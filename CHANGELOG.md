@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.35.0 (2026-12-28)
+
+- **Higher FPS and lower power draw:**
+  - Added **Smart Shading** (`Off`, `Balanced`, `Performance`) to save around 15% GPU power and boost FPS while keeping HUD elements and on-screen text sharp.
+  - Added **Fast Hardware** and **Hybrid** Frame Generation engine modes alongside standard NPU mode, giving a major base FPS boost when combining Universal Upscaler with Frame Generation, plus lower GPU load and faster Frame Generation in heavy DirectX 12 games with FSR 4.
+  - Added **Auto Dynamic Resolution** (`Off`, `30`, `40`, `45`, `60` FPS) that smoothly adjusts render resolution live to hold your chosen target frame rate without stutters or restarting the game, with live status inside the panel.
+  - Improved **Instant (0 ms)** Frame Generation sharpness with cleaner edges on fast-moving objects.
+- **New 3x Universal Upscaler and sharper Frame Generation (NPU Package 49):**
+  - Added **3x Fast** and **3x Quality** modes (`360p -> 1080p`) to Universal Upscaler for clean 3x upscaling in heavy, retro, and indie games without built-in upscalers.
+  - Upgraded the Frame Generation motion model for sharper detail and faster performance, including a higher-detail mode for **AYN Odin 3** and Snapdragon 8 Elite handhelds.
+  - Sped up NPU startup and improved memory sharing when combining upscaling and Frame Generation.
+  - Unlocked Qualcomm **ANF** upscaling on **AYN Odin 3**, Snapdragon 8 Elite, and **Retroid Pocket Duo**.
+- **Game compatibility and stability:**
+  - Fixed a black screen on startup when launching macOS games through **Machlator**.
+  - Added built-in compatibility profiles for **Dead Space** (2023) and **Onimusha: Way of the Sword** to prevent visual glitches and crashes during scene and resolution changes.
+  - Fixed false graphics-mode prompts on DirectX 12 games.
+  - Fixed **Ghost of Tsushima** render scaling override and repeated mode-switch logging.
+  - Fixed the silent waiting screen in **The Last Campfire** with clearer status hints and more reliable startup.
+  - Added an automatic conflict warning when ArmadaOS built-in Frame Generation is active alongside Vela Frame Generation.
+- **Clearer NPU setup, uninstall, and handheld support:**
+  - Hidden the NPU install button and update badge on handhelds whose processor does not support the Vela NPU package (such as the **Retroid Pocket 5**), with a clear note pointing to GPU upscalers instead.
+  - Added a fast, clear message on handhelds whose current OS build does not yet enable the NPU (such as the **Retroid Pocket Nova**).
+  - Improved NPU installer and Frame Generation test error messages so players see the actual reason in plain language instead of bare exit codes.
+  - Added in-panel **Uninstall NPU Package** support for both system-wide and user installs, and refreshed NPU status right away without needing a console restart.
+  - Added copy-paste terminal hints for custom NPU setups (such as **AYN Odin 2**) and improved **Retroid Pocket Duo** NPU support.
+- *Includes NPU Package 49 (required for 3x Universal Upscaler modes, the upgraded Frame Generation model, and faster NPU startup; Package 47 continues to work on supported handhelds without the new Package 49 modes). Available via the in-panel NPU updater.*
+
 ## 0.34.1 (2026-12-26)
 
 - **Smoother, more reliable Frame Generation:**

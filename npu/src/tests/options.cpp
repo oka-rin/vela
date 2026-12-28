@@ -22,7 +22,7 @@ int main() {
     assert(parsePower("preset=auto", defaults, power).empty());
     assert(power.gov && power.govAuto && power.sleep && power.govRails);
     assert(power.core == DCVS_VOLTAGE_VCORNER_TURBO);
-    assert(power.govMin == DCVS_VOLTAGE_VCORNER_SVS);
+    assert(power.govMin == DCVS_VOLTAGE_VCORNER_SVS2);
     assert(parsePower("preset=eco", defaults, power).empty());
     assert(power.gov && !power.govAuto && power.govDown == 300);
     assert(parsePower("preset=perf", defaults, power).empty());

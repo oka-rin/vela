@@ -50,6 +50,7 @@ compile_variant warp_mlfi_gm0_clean warp_mlfi      -DWARP_CLEAN_TILE=1 -DWARP_PA
 compile_variant warp_mlfi_gm0_ghost warp_mlfi      -DWARP_CLEAN_TILE=1 -DWARP_PAN_UBO=1 -DWARP_IND_LIST=1 -DWARP_GM0_CLEAN=1 -DWARP_GM0_GHOST=1
 compile_variant warp_mlfi_gm0_hud   warp_mlfi      -DWARP_PAN_UBO=1 -DWARP_IND_LIST=1 -DWARP_GM0_HUD=1
 compile_variant warp_mlfi_hud_ind   warp_mlfi      -DWARP_PAN_UBO=1 -DWARP_IND_LIST=1
+compile_variant warp_mlfi_gffe      warp_mlfi      -DWARP_GFFE_HIST=1
 if command -v python3 >/dev/null 2>&1; then
   python3 "$W/gen_spv_hdr.py" "$W/spv" "$W/spv_hdr"
 fi

@@ -148,3 +148,18 @@ in short form.
 - **CuNNy (`CuNNy-4x24-NVL` — `cunny_m2x_540_d2s2`, `cunny_m2x_360_d2s2`, `cunny_m15x_720_d2s3`)**
   - Upstream: [funnyplanter/CuNNy](https://github.com/funnyplanter/CuNNy) (GNU Lesser General Public License v3.0 — LGPL-3.0)
   - Used for: the Universal NPU Upscaler graphs (`540p → 1080p`, `360p → 720p`, and `720p → 1440p → 1080p` 1.5× Lanczos-2 SSAA) compiled with an embedded 3-channel RGB identity highway across HTP `v73`, `low4`, `v79`, and `v81`. Distributed as standalone QNN context binaries inside `vela-npu-sysext-29.raw` and invoked over IPC by `fsr4npud` (not statically linked into the plugin).
+
+## Added in 0.35.0 (NPU package 49)
+
+- **ANVIL (`ANVIL-S` — `anvil_s_544_noadd`)**
+  - Upstream: [NihilDigit/anvil](https://github.com/NihilDigit/anvil) (MIT License, Copyright (c) 2026 NihilDigit)
+  - Used for: the `anvil_s_544_noadd` neural frame interpolation refinement model packed inside `packs/fg.wpack` of `vela-npu-sysext-49.raw` and `vela-npu-user-49.tar.zst`, compiled on-device for Hexagon HTP (`v73`/`v75`/`v79`/`v81`) and invoked over IPC by `fsr4npud`.
+- **FastSal (`FastSal-A` — `fastsal_a_256x144`)**
+  - Upstream: [feiyanhu/FastSal](https://github.com/feiyanhu/FastSal) (Apache License, Version 2.0, Feiyan Hu and Kevin McGuinness)
+  - Used for: the `fastsal_a_256x144` MobileNetV2 visual saliency model packed inside `packs/sr.wpack` of NPU package 49 for perceptual VRS guidance, invoked over IPC by `fsr4npud`.
+- **Qualcomm AI Hub Models — QuickSRNetMedium 3x & QuickSRNetLarge 3x (`qsr_m3x_360_d2s3`, `qsr_l3x_360_d2s3`)**
+  - Upstream: [qualcomm/ai-hub-models](https://github.com/qualcomm/ai-hub-models) / [quic/aimet-model-zoo](https://github.com/quic/aimet-model-zoo) (BSD-3-Clause License, Copyright 2025 Qualcomm Technologies, Inc. and/or its subsidiaries)
+  - Used for: the 3× spatial super-resolution models (`360p → 1080p`, including the 0-spill 9-strip `QuickSRNetLarge` `s9` variant) packed inside `packs/sr.wpack` of NPU package 49.
+- **Practical-RIFE v4.22-lite (`rife422_lite_320x192_gs16`, `rife422_lite_512x288_gs16`) & Fused CuNNy-4x32 + RIFE v4.15-lite (`fused_c4x32_rife415_540`)**
+  - Upstream: [hzwer/Practical-RIFE](https://github.com/hzwer/Practical-RIFE) (MIT License, Copyright (c) 2021 hzwer) and [funnyplanter/CuNNy](https://github.com/funnyplanter/CuNNy) (LGPL-3.0)
+  - Used for: the `rife422_lite` optical-flow FrameGen graphs (`320×192` and `512×288`) and the combined 2-input + 3-output `fused_c4x32_rife415_540` SR+FG super-graph packed inside `packs/fg.wpack` of NPU package 49 and invoked over IPC by `fsr4npud`.

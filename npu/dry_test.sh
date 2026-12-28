@@ -33,3 +33,12 @@ printf 'retroidpocket,rp5\0qcom,sm8250\0' > /tmp/compatible_b
 VELA_NPU_COMPATIBLE=/tmp/compatible_b sh "$HERE/install-vela-npu.sh" --image "$IMG"; echo "rc $?"
 echo "--- run C: wrong image (must fail on sha256)"
 sh "$HERE/install-vela-npu.sh" --image "$HERE/install-vela-npu.sh"; echo "rc $?"
+echo "--- run D: missing /dev/fastrpc-cdsp (RP Nova fail-fast; must fail cleanly)"
+VELA_NPU_CHECK_CDSP=1 VELA_NPU_CDSP_DEV=/tmp/no_cdsp VELA_NPU_CDSP_SEC_DEV=/tmp/no_cdsp_sec \
+  sh "$HERE/install-vela-npu.sh" --image "$IMG"; echo "rc $?"
+echo "--- run E: missing /dev/fastrpc-cdsp with --force (must bypass fail-fast)"
+VELA_NPU_CHECK_CDSP=1 VELA_NPU_CDSP_DEV=/tmp/no_cdsp VELA_NPU_CDSP_SEC_DEV=/tmp/no_cdsp_sec \
+  sh "$HERE/install-vela-npu.sh" --image "$IMG" --force; echo "rc $?"
+echo "--- run F: DSP shell version mismatch (must print copy-paste curl commands)"
+VELA_NPU_FW_TAG="CDSP.HT.9.9.9-00001-MOCK-1" \
+  sh "$HERE/install-vela-npu.sh" --image "$IMG"; echo "rc $?"

@@ -5,6 +5,16 @@ import { menuHint, MODEL_NAME, npuReason, reasonText, t, tOr } from "./strings";
 
 // ---- what the backend sends (main.py game_state, py_modules/sgsr3.py log_summary) ----------------------------------------
 export type NpuLog = { state: "on" | "fallback" | "off" | null; mode: string | null; reason: string | null };
+export type AutoDrsLog = {
+  state: "active" | "armed" | "game_static" | "off";
+  target_fps?: number | null;
+  min_scale?: number | null;
+  max_scale?: number | null;
+  ratio?: number | null;
+  ewma_ms?: number | null;
+  fps?: number | null;
+  reason?: string | null;
+};
 export type S3Log = {
   api?: string | null; out_format?: boolean;
   sgsr3: boolean; render: string | null; output: string | null; mode: string | null; calibrated?: boolean;
@@ -14,8 +24,12 @@ export type S3Log = {
   fsr4_why?: string | null; sgsr2_instead?: string | null;
   not_offered?: string | null; npu?: NpuLog | null;
   low_latency?: string | null;
+  auto_drs?: AutoDrsLog | null;
 };
-export type Live = { model?: string; npu?: number; npuexact?: number; fastgrid?: number };
+export type Live = {
+  model?: string; npu?: number; npuexact?: number; fastgrid?: number;
+  drs_target_fps?: number; drs_min_scale?: number; drs_max_scale?: number;
+};
 export type NpuStatus = {
   ready?: boolean;
   service?: {
@@ -52,7 +66,7 @@ export type S3State = {
 };
 export type Check = { kind: string; reason: string | null; pending?: string | null; dx11_only?: boolean };
 export type NpuExtraBrief = {
-  sr: "off" | "enhance" | "cunny" | "cunny_hq" | "qsr" | "sesr" | "quality" | "ultra" | "performance";
+  sr: "off" | "enhance" | "cunny" | "cunny_hq" | "qsr_m3x" | "qsr_l3x" | "qsr" | "sesr" | "quality" | "ultra" | "performance";
   fg: boolean;
   fg_mult?: number | "auto";
   sr_ready?: boolean;
@@ -61,6 +75,8 @@ export type NpuExtraBrief = {
   fg_crt_beam?: boolean;
   fg_hud_auto?: boolean;
   fg_depth_guide?: "off" | "on" | "auto";
+  fg_engine?: "auto" | "npu" | "qcom_bm" | "qcom_hybrid";
+  vrs_mode?: "off" | "balanced" | "performance";
   compare?: number;
   ac_auto_switch?: boolean;
   intent_preset?: string;

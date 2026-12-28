@@ -1,0 +1,67 @@
+#version 450
+// Vela Package 49 Opt-in ANVIL-S (544p, 0-GridSample, 0-Add) Pre-Warp Packer
+// Packs pre-warped (I0_w.rgb, I1_w.rgb) into NHWC [1, 544, 960, 6] UFIXED_POINT_8 DMA-buf (3,133,440 B).
+// 16x8 WG, 4 pixels/thread = 24 B = 6 coalesced uint32 stores, 0 LDS, 0 spills on Adreno 740 & 830!
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform mediump sampler2D uImg0;
+layout(set = 0, binding = 1) uniform mediump sampler2D uImg1;
+layout(set = 0, binding = 2) uniform sampler2D uFlowTex;
+layout(set = 0, binding = 3, std430) writeonly buffer AnvilInBuf {
+    uint data[];
+} uOut;
+
+layout(push_constant) uniform PC {
+    int outW;    // 960 (must be multiple of 4)
+    int outH;    // 544 (540 active + 4 edge-padded rows)
+    int actH;    // 540
+    int hdrMode; // 0: SDR, 1: scRGB FP16, 2: PQ
+    float t;     // 0.5
+} pc;
+
+f16vec3 toSdr(f16vec3 c, int hdrMode) {
+    if (hdrMode == 1) {
+        vec3 p = clamp(vec3(c), vec3(0.0), vec3(32768.0));
+        return f16vec3(p * inversesqrt(max(p * (vec3(1.0) + p), vec3(1e-12))));
+    }
+    return clamp(c, f16vec3(0.0), f16vec3(1.0));
+}
+
+void samplePair(int px, int py, vec2 invAct, float s0, float s1, out uvec3 a0, out uvec3 a1) {
+    vec2 uv = (vec2(float(px), float(py)) + 0.5) * invAct;
+    vec4 fl = textureLod(uFlowTex, uv, 0.0);
+    vec2 uv0 = clamp(uv + fl.xy * s0, vec2(0.0), vec2(1.0));
+    vec2 uv1 = clamp(uv + fl.zw * s1, vec2(0.0), vec2(1.0));
+    f16vec3 c0 = toSdr(f16vec3(textureLod(uImg0, uv0, 0.0).rgb), pc.hdrMode);
+    f16vec3 c1 = toSdr(f16vec3(textureLod(uImg1, uv1, 0.0).rgb), pc.hdrMode);
+    a0 = uvec3(clamp(round(vec3(c0) * 255.0), vec3(0.0), vec3(255.0)));
+    a1 = uvec3(clamp(round(vec3(c1) * 255.0), vec3(0.0), vec3(255.0)));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int quadW = pc.outW >> 2;
+    if (gid.x >= quadW || gid.y >= pc.outH) return;
+
+    int py = min(gid.y, pc.actH - 1);
+    int x0 = gid.x * 4;
+    vec2 invAct = vec2(1.0 / float(pc.outW), 1.0 / float(pc.actH));
+    float s0 = clamp(2.0 * pc.t, 0.0, 2.0);
+    float s1 = clamp(2.0 * (1.0 - pc.t), 0.0, 2.0);
+
+    uvec3 p0a, p0b, p1a, p1b, p2a, p2b, p3a, p3b;
+    samplePair(x0 + 0, py, invAct, s0, s1, p0a, p0b);
+    samplePair(x0 + 1, py, invAct, s0, s1, p1a, p1b);
+    samplePair(x0 + 2, py, invAct, s0, s1, p2a, p2b);
+    samplePair(x0 + 3, py, invAct, s0, s1, p3a, p3b);
+
+    uint base = (uint(gid.y) * uint(quadW) + uint(gid.x)) * 6u;
+    uOut.data[base + 0u] = p0a.r | (p0a.g << 8u) | (p0a.b << 16u) | (p0b.r << 24u);
+    uOut.data[base + 1u] = p0b.g | (p0b.b << 8u) | (p1a.r << 16u) | (p1a.g << 24u);
+    uOut.data[base + 2u] = p1a.b | (p1b.r << 8u) | (p1b.g << 16u) | (p1b.b << 24u);
+    uOut.data[base + 3u] = p2a.r | (p2a.g << 8u) | (p2a.b << 16u) | (p2b.r << 24u);
+    uOut.data[base + 4u] = p2b.g | (p2b.b << 8u) | (p3a.r << 16u) | (p3a.g << 24u);
+    uOut.data[base + 5u] = p3a.b | (p3b.r << 8u) | (p3b.g << 16u) | (p3b.b << 24u);
+}

@@ -62,6 +62,8 @@
 #include "System/QnnSystemInterface.h"
 #include "HTP/QnnHtpDevice.h"
 #include "HTP/QnnHtpContext.h"
+#include "HTP/QnnHtpGraph.h"
+#include "HTP/QnnHtpSystemContext.h"
 #include "HTP/QnnHtpPerfInfrastructure.h"
 #include "HTP/QnnHtpMem.h"
 #endif
@@ -203,24 +205,20 @@ static void sdNotify(const char* msg) {   // systemd Type=notify, no libsystemd 
   if (sendto(s, msg, strlen(msg), MSG_NOSIGNAL, (sockaddr*)&a, (socklen_t)(offsetof(sockaddr_un, sun_path) + n)) < 0) {}
   close(s); }
 static volatile sig_atomic_t gStop = 0;
-#ifdef __ANDROID__
 static volatile sig_atomic_t gSignalWakeFd = -1;
-#endif
 static void onSig(int) {
   gStop = 1;
-#ifdef __ANDROID__
   const int saved = errno;
   const int fd = gSignalWakeFd;
   const uint64_t one = 1;
   if (fd >= 0 && write(fd, &one, sizeof one) < 0) {}
   errno = saved;
-#endif
 }
 #endif
 
 // ---------------- options
 static string optName = FSR4NPU_DEFAULT_NAME, optBackend = "stub", optCtx;
-static uint64_t optStubBytes = 8294400; static int optStubNout = 1, optStubDelayUs = 0, optStubLoadMs = 0, optMaxClients = 4, optExitAfter = 0, optMaxSec = 0, optQnnLog = 0;
+static uint64_t optStubBytes = 8294400; static int optStubNout = 1, optStubDelayUs = 0, optStubLoadMs = 0, optMaxClients = 4, optExitAfter = 0, optMaxSec = 0, optQnnLog = 0, optHvxThreads = 0;
 static vector<uid_t> allowUid; static vector<gid_t> allowGid;
 // 3 loaded graphs: a game uses the Performance and Ultra Performance graphs of one output size and may pass through a second size.
 static string optGraphs, optGraphDir, optSocketPrefix = "fsr4npud_"; static int optMaxLoaded = 3, optGraphIdleMs = 120000, optGraphRetryMs = 10000, optLoadHardMs = 20000; static bool optAutoChipDir = false;
@@ -551,13 +549,16 @@ static void wdWake(bool active) {
 }
 
 // ---------------- graphs (both backends)
+static constexpr uint32_t kMaxInTensors = 4;
+static inline uint64_t alignInOff(uint64_t x) { return (x + FSR4NPU_ALIGN - 1) & ~uint64_t(FSR4NPU_ALIGN - 1); }
 struct Graph {
   string sock, path, key, name = "stub"; int ls = -1; bool keep = false;   // keep: --name mode, loaded at the start and never unloaded
-  string wpackPath, wpackEntry; uint64_t wpackTag = 0; bool fromWpack = false;
+  string wpackPath, wpackEntry; uint64_t wpackTag = 0; uint32_t wpackHvx = 0; bool fromWpack = false;
   enum State { IDLE, LOADING, LOADED, UNLOADING, FAILED } st = IDLE; bool infoReady = false, reload = false, evictRetried = false; double retryAt = 0, lastUse = 0;
-  uint32_t nt = 0; uint64_t bytes[FSR4NPU_MAXT] = {}; int stubDelayUs = -1; int pins = 0;   // pins: connected clients
+  uint32_t nt = 0, nIn = 1; uint64_t bytes[FSR4NPU_MAXT] = {}; uint64_t inBytes[kMaxInTensors] = {}; uint64_t inRelOff[kMaxInTensors] = {}; int stubDelayUs = -1; int pins = 0;   // pins: connected clients
   // valid while LOADED; the loader thread owns them during LOADING and UNLOADING
-  Qnn_GraphHandle_t G = nullptr; Qnn_ContextHandle_t CTX = nullptr; QnnSystemContext_Handle_t sc = nullptr; vector<uint8_t> bin; Qnn_Tensor_t T[FSR4NPU_MAXT];
+  Qnn_GraphHandle_t G = nullptr; Qnn_ContextHandle_t CTX = nullptr; QnnSystemContext_Handle_t sc = nullptr; vector<uint8_t> bin; Qnn_Tensor_t T[FSR4NPU_MAXT]; Qnn_Tensor_t inT[kMaxInTensors]{};
+  bool inMultiCtxGroup = false, isMultiCtxRoot = false;
   // ANF graph family (one context holding graphs <name>_p0 .. _p<ng-1>): ng > 1; the phase of a frame picks GP[phase] / TP[phase]. ng == 1: unused.
   int ng = 1; Qnn_GraphHandle_t GP[64] = {}; Qnn_Tensor_t TP[64][2];
 };
@@ -572,11 +573,11 @@ static QNN_INTERFACE_VER_TYPE Q{}; static QNN_SYSTEM_INTERFACE_VER_TYPE S{}; sta
 static std::mutex gQnnMu, gCtxLifeMu;
 typedef void (*RInit)(); typedef void (*RDeinit)(); typedef void* (*RAlloc)(int, uint32_t, int); typedef int (*RFd)(void*); typedef void (*RFree)(void*);
 typedef int (*RegDma)(int, uint32_t);
+static Qnn_LogHandle_t gQnnLog = nullptr;
 #ifdef FSR4NPUD_AS_LIBRARY
 static void* gQnnSystemSo = nullptr;
 static void* gQnnHtpSo = nullptr;
 static void* gRpcSo = nullptr;
-static Qnn_LogHandle_t gQnnLog = nullptr;
 #endif
 static RAlloc rAlloc = nullptr; static RFd rToFd = nullptr; static RFree rFree = nullptr; static RDeinit rDeinit = nullptr; static RegDma rRegDma = nullptr;
 
@@ -589,18 +590,57 @@ static bool gHmxV2Auto = false;   // auto-enabled on HTP v75/v79/v81 when HMX_V2
 static bool gHmxV2ProbedOk = false;   // true once HMX_V2 succeeded on gPcid -> safe to batch {&dcvsV3, &hmxV2, nullptr}
 static bool gOptRpcLatOk = true, gOptAdaptPollOk = true, gOptAdaptNeedsRpcPoll = true, gOptHmxTmoOk = true;
 static uint32_t gLastRpcLat = UINT32_MAX, gLastAdaptPoll = UINT32_MAX, gLastHmxTmo = UINT32_MAX;
-static std::atomic<int> gShareResSupport{1};   // QNN_HTP_CONTEXT_CONFIG_OPTION_SHARE_RESOURCES (graceful fallback to nullptr)
+struct MultiCtxGroup {
+  Qnn_ContextHandle_t root = nullptr;   // firstGroupHandle (valid only while rootAlive == true)
+  uint64_t maxSpillFill = 0;            // spill-fill buffer size registered with root
+  int memberCount = 0;                  // loaded contexts sharing this group
+  bool rootAlive = false;
+};
+static MultiCtxGroup gMultiCtxGroup;    // guarded by gCtxLifeMu (and shutdown after loader.join)
+static std::atomic<int> gMultiCtxSupport{1};   // QNN_HTP_CONTEXT_CONFIG_OPTION_REGISTER_MULTI_CONTEXTS
+static std::atomic<int> gInitAccelSupport{1};  // QNN_HTP_CONTEXT_CONFIG_OPTION_INIT_ACCELERATION (idle-only)
+static std::atomic<int> gActiveExecClients{0}; // clients currently registered (capable of concurrent graphExecute)
+static uint64_t gMultiCtxDefaultSpillBytes = 32ull * 1024ull * 1024ull;  // default 32 MiB shared spill-fill cap
+
+static int gRealSocId = 0;
+
+static int htpArchFromSocId(int sid) {
+  if (sid == 519 || sid == 536 || sid == 603 || sid == 732 || sid == 733 || sid == 757) return 73;
+  if (sid == 557 || sid == 577 || sid == 657 || sid == 658 || sid == 682) return 75;
+  if (sid == 618 || sid == 639 || sid == 706) return 79;
+  if (sid == 660 || sid == 661) return 81;
+  return 0;
+}
+
+static bool isExperimentalQ7790() {
+  if (gRealSocId == 732 || gRealSocId == 733 || gRealSocId == 757) return true;
+  FILE* f = fopen("/sys/devices/soc0/soc_id", "r");
+  if (f) {
+    int sid = 0;
+    int ok = fscanf(f, "%d", &sid);
+    fclose(f);
+    if (ok == 1 && (sid == 732 || sid == 733 || sid == 757)) return true;
+  }
+  f = fopen("/proc/device-tree/compatible", "rb");
+  if (f) {
+    char buf[512]; size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f); buf[n] = 0;
+    for (size_t i = 0; i < n; ) {
+      const char* s = buf + i;
+      if (!strcmp(s, "qcom,eliza") || !strcmp(s, "retroidpocket,duo")) return true;
+      i += strlen(s) + 1;
+    }
+  }
+  return false;
+}
 
 static int detectHtpArchSysfs() {
+  if (int a = htpArchFromSocId(gRealSocId)) return a;
   FILE* f = fopen("/sys/devices/soc0/soc_id", "r");
   if (f) {
     int sid = 0;
     if (fscanf(f, "%d", &sid) == 1) {
       fclose(f);
-      if (sid == 519 || sid == 536 || sid == 603 || sid == 732) return 73;
-      if (sid == 557 || sid == 577 || sid == 657 || sid == 658 || sid == 682) return 75;
-      if (sid == 618 || sid == 639 || sid == 706) return 79;
-      if (sid == 660 || sid == 661) return 81;
+      if (int a = htpArchFromSocId(sid)) return a;
     } else fclose(f);
   }
   f = fopen("/proc/device-tree/compatible", "rb");
@@ -652,12 +692,12 @@ static QnnHtpPerfInfrastructure_ExpVoltageCorner_t cornerToExp(uint32_t c) {
 #define QK(x) do { Qnn_ErrorHandle_t e_ = (x); if (e_ != QNN_SUCCESS) { logf("FAIL %s = 0x%lx", #x, (unsigned long)e_); return false; } } while (0)
 static bool qnnOpen() {   // backend, device, power id, rpcmem: the fastrpc session of this process; no graph
   double t0 = now_ms();
-  int realSid = 0;
+  gRealSocId = 0;
   const char* why = nullptr;
-  if (const char* mapped = velaSocCompatInit(&realSid, &why)) {
-    logf("soc_id compat: real=%d -> QNN=%.*s (%s)", realSid, (int)strcspn(mapped, "\r\n"), mapped, why ? why : "compat");
+  if (const char* mapped = velaSocCompatInit(&gRealSocId, &why)) {
+    logf("soc_id compat: real=%d -> QNN=%.*s (%s)", gRealSocId, (int)strcspn(mapped, "\r\n"), mapped, why ? why : "compat");
   }
-  void* hs = dlopen("libQnnSystem.so", RTLD_NOW | RTLD_LOCAL); void* hb = dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL); void* hr = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
+  void* hr = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL); void* hs = dlopen("libQnnSystem.so", RTLD_NOW | RTLD_LOCAL); void* hb = dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL);
 #ifdef FSR4NPUD_AS_LIBRARY
   gQnnSystemSo = hs; gQnnHtpSo = hb; gRpcSo = hr;
 #endif
@@ -680,9 +720,7 @@ static bool qnnOpen() {   // backend, device, power id, rpcmem: the fastrpc sess
   S = sp[0]->QNN_SYSTEM_INTERFACE_VER_NAME; Q = ip[0]->QNN_INTERFACE_VER_NAME;
   Qnn_LogHandle_t lgh = nullptr;
   if (optQnnLog > 0) Q.logCreate([](const char* fmt, QnnLog_Level_t lv, uint64_t, va_list a) { fprintf(stderr, "QNNLOG%d ", (int)lv); vfprintf(stderr, fmt, a); size_t L = strlen(fmt); if (!L || fmt[L - 1] != '\n') fputc('\n', stderr); }, (QnnLog_Level_t)optQnnLog, &lgh);
-#ifdef FSR4NPUD_AS_LIBRARY
   gQnnLog = lgh;
-#endif
   Qnn_ErrorHandle_t beRc = QNN_SUCCESS;
   for (int attempt = 0; attempt < 4; attempt++) {
     BE = nullptr;
@@ -711,24 +749,46 @@ static bool qnnOpen() {   // backend, device, power id, rpcmem: the fastrpc sess
     }
   }
   if (!gHtpArch) gHtpArch = detectHtpArchSysfs();
-  if (const char* sr = getenv("FSR4NPUD_SHARE_RESOURCES")) {
-    if (sr[0] == '0') gShareResSupport.store(0);
-    else if (sr[0] == '1') gShareResSupport.store(1);
-  } else if (gHtpArch > 0 && gHtpArch <= 73) {
-    gShareResSupport.store(0);
-    logf("share_resources: disabled on HTP v%d (unsupported in QAIRT 2.47)", gHtpArch);
+  if (const char* mc = getenv("FSR4NPUD_MULTI_CONTEXTS")) {
+    gMultiCtxSupport.store(atoi(mc) != 0 ? 1 : 0);
+  } else if (const char* sr = getenv("FSR4NPUD_SHARE_RESOURCES")) {
+    gMultiCtxSupport.store(atoi(sr) != 0 ? 1 : 0);
+  } else {
+    gMultiCtxSupport.store(1);
   }
+  if (const char* sm = getenv("FSR4NPUD_MULTI_CTX_SPILL_MB")) {
+    int mb = atoi(sm);
+    if (mb >= 1 && mb <= 256) gMultiCtxDefaultSpillBytes = (uint64_t)mb * 1024ull * 1024ull;
+  }
+  if (const char* ia = getenv("FSR4NPUD_INIT_ACCEL")) {
+    gInitAccelSupport.store(atoi(ia) != 0 ? 1 : 0);
+  } else {
+    gInitAccelSupport.store(1);
+  }
+  logf("context_opts: multi_contexts=%d (default_spill=%llu MiB, HTP v%d), init_accel=%d (idle-only)",
+       gMultiCtxSupport.load(), (unsigned long long)(gMultiCtxDefaultSpillBytes >> 20), gHtpArch,
+       gInitAccelSupport.load());
   { QnnDevice_Infrastructure_t inf = nullptr;   // create the power config id only; the vote follows the clients (powerVote)
-    if (Q.deviceGetInfrastructure(&inf) == QNN_SUCCESS && inf) { gPerf = &((QnnHtpDevice_Infrastructure_t*)inf)->perfInfra; QK(gPerf->createPowerConfigId(0, 0, &gPcid)); gPcidValid = true;
-      // Arm auto-HMX_V2 on HTP v75/v79/v81: QNN requires DCVS_V3 params to be set on gPcid BEFORE
-      // HMX_V2 (otherwise rc 0x32c9), so powerSendOn() probes HMX_V2 separately once and then
-      // batches {&dcvsV3, &hmxV2, nullptr} into a single FastRPC setPowerConfig call.
-      const bool allowAutoHmx = !(getenv("FSR4NPUD_HMX_V2") && atoi(getenv("FSR4NPUD_HMX_V2")) == 0);
-      gHmxV2Auto = (allowAutoHmx && gHtpArch >= 75);
-      if (gHtpArch >= 75) {
-        logf("power: HTP v%d auto-HMX_V2 %s (floor >= NOM on v79+, batched after probe)", gHtpArch, gHmxV2Auto ? "armed" : "off");
+    if (Q.deviceGetInfrastructure(&inf) == QNN_SUCCESS && inf) {
+      gPerf = &((QnnHtpDevice_Infrastructure_t*)inf)->perfInfra;
+      Qnn_ErrorHandle_t pcRc = gPerf->createPowerConfigId(0, 0, &gPcid);
+      if (pcRc != QNN_SUCCESS) {
+        logf("power: createPowerConfigId failed rc 0x%lx -> disabling HTP power votes (non-fatal)", (unsigned long)pcRc);
+        gPerf = nullptr;
+        gPcidValid = false;
+      } else {
+        gPcidValid = true;
+        // Arm auto-HMX_V2 on HTP v75/v79/v81: QNN requires DCVS_V3 params to be set on gPcid BEFORE
+        // HMX_V2 (otherwise rc 0x32c9), so powerSendOn() probes HMX_V2 separately once and then
+        // batches {&dcvsV3, &hmxV2, nullptr} into a single FastRPC setPowerConfig call.
+        const bool allowAutoHmx = !(getenv("FSR4NPUD_HMX_V2") && atoi(getenv("FSR4NPUD_HMX_V2")) == 0);
+        gHmxV2Auto = (allowAutoHmx && gHtpArch >= 75);
+        if (gHtpArch >= 75) {
+          logf("power: HTP v%d auto-HMX_V2 %s (floor >= NOM on v79+, batched after probe)", gHtpArch, gHmxV2Auto ? "armed" : "off");
+        }
+        logf("power: config id %u (HTP v%d), no vote until a client connects", gPcid, gHtpArch);
       }
-      logf("power: config id %u (HTP v%d), no vote until a client connects", gPcid, gHtpArch); } else logf("power: no HTP perf infrastructure, no votes"); }
+    } else logf("power: no HTP perf infrastructure, no votes"); }
   auto rpcInit = (RInit)dlsym(hr, "rpcmem_init");
   if (rpcInit) rpcInit();
   rAlloc = (RAlloc)dlsym(hr, "rpcmem_alloc"); rToFd = (RFd)dlsym(hr, "rpcmem_to_fd"); rFree = (RFree)dlsym(hr, "rpcmem_free");
@@ -739,13 +799,14 @@ static bool qnnOpen() {   // backend, device, power id, rpcmem: the fastrpc sess
 #endif
   return rAlloc && rToFd;
 }
-// What a graph file says, with no context and no DSP. sc stays alive with T[]: their dimensions point into it.
-struct Parsed { int ng = 1; string names[64]; Qnn_Tensor_t TP[64][2]; vector<uint8_t> bin; QnnSystemContext_Handle_t sc = nullptr; Qnn_Tensor_t T[FSR4NPU_MAXT]; uint32_t nt = 0; uint64_t bytes[FSR4NPU_MAXT] = {}; string name; int stubDelayUs = -1, stubLoadMs = 0; };
+// What a graph file says, with no context and no DSP. sc stays alive with T[]/inT[]: their dimensions point into it.
+struct Parsed { int ng = 1; string names[64]; Qnn_Tensor_t TP[64][2]; vector<uint8_t> bin; QnnSystemContext_Handle_t sc = nullptr; Qnn_Tensor_t T[FSR4NPU_MAXT]; Qnn_Tensor_t inT[kMaxInTensors]{}; uint32_t nt = 0, nIn = 1; uint64_t bytes[FSR4NPU_MAXT] = {}; uint64_t inBytes[kMaxInTensors] = {}; uint64_t inRelOff[kMaxInTensors] = {}; uint64_t spillFillBytes = 0; string name; int stubDelayUs = -1, stubLoadMs = 0; };
 static bool parseStub(const Graph* g, Parsed& o) {
   unsigned long long b = optStubBytes; int nout = optStubNout; o.stubLoadMs = optStubLoadMs; o.name = g->name;
   if (!g->path.empty()) { FILE* f = fopen(g->path.c_str(), "r"); if (!f) { logf("FAIL cannot open graph file %s", g->path.c_str()); return false; }
     int n = fscanf(f, "stub %llu %d %d %d", &b, &nout, &o.stubDelayUs, &o.stubLoadMs); fclose(f); if (n < 2) { logf("FAIL %s is not a stub graph file", g->path.c_str()); return false; } }
   if (nout < 1 || nout > FSR4NPU_MAXT - 1) return false;
+  o.nIn = 1; o.inBytes[0] = b; o.inRelOff[0] = 0;
   o.nt = 1 + nout; for (uint32_t k = 0; k < o.nt; k++) o.bytes[k] = b; return true; }
 static bool parseGraph(const Graph* g, Parsed& o) {
   if (!isQnn) return parseStub(g, o);
@@ -755,19 +816,55 @@ static bool parseGraph(const Graph* g, Parsed& o) {
   QK(S.systemContextCreate(&o.sc)); const QnnSystemContext_BinaryInfo_t* bi = nullptr; Qnn_ContextBinarySize_t bis = 0;
   QK(S.systemContextGetBinaryInfo(o.sc, o.bin.data(), bsz, &bi, &bis));
   const QnnSystemContext_GraphInfo_t* gi = bi->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1 ? bi->contextBinaryInfoV1.graphs : bi->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2 ? bi->contextBinaryInfoV2.graphs : bi->contextBinaryInfoV3.graphs;
-  const char* gname; const Qnn_Tensor_t *gin, *gout; uint32_t nOut;
-  if (gi->version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1) { gname = gi->graphInfoV1.graphName; gin = gi->graphInfoV1.graphInputs; gout = gi->graphInfoV1.graphOutputs; nOut = gi->graphInfoV1.numGraphOutputs; }
-  else if (gi->version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_2) { gname = gi->graphInfoV2.graphName; gin = gi->graphInfoV2.graphInputs; gout = gi->graphInfoV2.graphOutputs; nOut = gi->graphInfoV2.numGraphOutputs; }
-  else { gname = gi->graphInfoV3.graphName; gin = gi->graphInfoV3.graphInputs; gout = gi->graphInfoV3.graphOutputs; nOut = gi->graphInfoV3.numGraphOutputs; }
+  const char* gname; const Qnn_Tensor_t *gin, *gout; uint32_t nIn, nOut;
+  if (gi->version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1) { gname = gi->graphInfoV1.graphName; gin = gi->graphInfoV1.graphInputs; nIn = gi->graphInfoV1.numGraphInputs; gout = gi->graphInfoV1.graphOutputs; nOut = gi->graphInfoV1.numGraphOutputs; }
+  else if (gi->version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_2) { gname = gi->graphInfoV2.graphName; gin = gi->graphInfoV2.graphInputs; nIn = gi->graphInfoV2.numGraphInputs; gout = gi->graphInfoV2.graphOutputs; nOut = gi->graphInfoV2.numGraphOutputs; }
+  else { gname = gi->graphInfoV3.graphName; gin = gi->graphInfoV3.graphInputs; nIn = gi->graphInfoV3.numGraphInputs; gout = gi->graphInfoV3.graphOutputs; nOut = gi->graphInfoV3.numGraphOutputs; }
+  if (nIn < 1 || nIn > kMaxInTensors) { logf("FAIL graph has %u inputs (max %u)", nIn, kMaxInTensors); return false; }
   if (nOut < 1 || nOut > FSR4NPU_MAXT - 1) { logf("FAIL graph has %u outputs", nOut); return false; }
+  o.nIn = nIn;
+  uint64_t inTot = 0;
+  for (uint32_t j = 0; j < nIn; j++) {
+    if (j > 0) inTot = alignInOff(inTot);
+    o.inT[j] = gin[j];
+    o.inRelOff[j] = inTot;
+    o.inBytes[j] = tensorBytes(gin[j]);
+    inTot += o.inBytes[j];
+  }
   o.T[0] = gin[0];
   if (nOut == 2) { int iu = strcmp(gout[0].v1.name, "p3u_o") == 0 ? 0 : 1; o.T[1] = gout[iu]; o.T[2] = gout[1 - iu]; }   // with two outputs, the one named p3u_o goes first
   else for (uint32_t k = 0; k < nOut; k++) o.T[1 + k] = gout[k];
-  o.nt = 1 + nOut; o.name = gname; for (uint32_t k = 0; k < o.nt; k++) o.bytes[k] = tensorBytes(o.T[k]);
+  o.nt = 1 + nOut; o.name = gname; o.bytes[0] = inTot;
+  for (uint32_t k = 1; k < o.nt; k++) o.bytes[k] = tensorBytes(o.T[k]);
   // ANF family: more than one graph in the context, each named <family>_p<phase> with 1 input and 1 output of the same sizes
   const uint32_t ngr = bi->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1 ? bi->contextBinaryInfoV1.numGraphs : bi->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2 ? bi->contextBinaryInfoV2.numGraphs : bi->contextBinaryInfoV3.numGraphs;
+  o.spillFillBytes = 0;
+  if (bi->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1 && bi->contextBinaryInfoV1.hwInfoBlob &&
+      bi->contextBinaryInfoV1.hwInfoBlobSize >= sizeof(QnnHtpSystemContext_HwBlobInfo_t)) {
+    const auto* hb = (const QnnHtpSystemContext_HwBlobInfo_t*)bi->contextBinaryInfoV1.hwInfoBlob;
+    if (hb->version == QNN_SYSTEM_CONTEXT_HTP_HW_INFO_BLOB_VERSION_V1) {
+      o.spillFillBytes = max(o.spillFillBytes, hb->contextBinaryHwInfoBlobV1_t.spillFillBufferSize);
+    }
+  } else if (bi->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2 && bi->contextBinaryInfoV2.hwInfoBlob &&
+             bi->contextBinaryInfoV2.hwInfoBlobSize >= sizeof(QnnHtpSystemContext_HwBlobInfo_t)) {
+    const auto* hb = (const QnnHtpSystemContext_HwBlobInfo_t*)bi->contextBinaryInfoV2.hwInfoBlob;
+    if (hb->version == QNN_SYSTEM_CONTEXT_HTP_HW_INFO_BLOB_VERSION_V1) {
+      o.spillFillBytes = max(o.spillFillBytes, hb->contextBinaryHwInfoBlobV1_t.spillFillBufferSize);
+    }
+  } else if (bi->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_3) {
+    for (uint32_t k = 0; k < ngr; k++) {
+      const QnnSystemContext_GraphInfo_t* gk = gi + k;
+      if (gk->version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_3 && gk->graphInfoV3.graphBlobInfo &&
+          gk->graphInfoV3.graphBlobInfoSize >= sizeof(QnnHtpSystemContext_GraphBlobInfo_t)) {
+        const auto* gb = (const QnnHtpSystemContext_GraphBlobInfo_t*)gk->graphInfoV3.graphBlobInfo;
+        if (gb->version == QNN_SYSTEM_CONTEXT_HTP_GRAPH_INFO_BLOB_VERSION_V1) {
+          o.spillFillBytes = max(o.spillFillBytes, gb->contextBinaryGraphBlobInfoV1.spillFillBufferSize);
+        }
+      }
+    }
+  }
   if (ngr > 1) {
-    if (ngr > 64 || nOut != 1) { logf("FAIL context has %u graphs (a family needs 2..64 graphs with 1 output)", ngr); return false; }
+    if (ngr > 64 || nIn != 1 || nOut != 1) { logf("FAIL context has %u graphs (a family needs 2..64 graphs with 1 input and 1 output)", ngr); return false; }
     for (uint32_t k = 0; k < ngr; k++) {
       const QnnSystemContext_GraphInfo_t* gk = gi + k; const char* nm; const Qnn_Tensor_t *ki, *ko; uint32_t no;
       if (gk->version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1) { nm = gk->graphInfoV1.graphName; ki = gk->graphInfoV1.graphInputs; ko = gk->graphInfoV1.graphOutputs; no = gk->graphInfoV1.numGraphOutputs; }
@@ -782,6 +879,32 @@ static bool parseGraph(const Graph* g, Parsed& o) {
   return true;
 }
 static void parsedFree(Parsed& o) { if (o.sc) S.systemContextFree(o.sc); o.sc = nullptr; vector<uint8_t>().swap(o.bin); }
+static bool needsV73Hvx2Name(const string& nm) {
+  return nm.rfind("rife", 0) == 0 || nm.rfind("fastsal", 0) == 0 ||
+         nm.rfind("fused_", 0) == 0 || nm.rfind("mlfi_", 0) == 0;
+}
+static int resolveGraphHvxThreads(const Graph* g, const char* graphName, const char** srcOut = nullptr) {
+  if (optHvxThreads > 0) { if (srcOut) *srcOut = "override"; return optHvxThreads; }
+  if (gHtpArch != 73) return 0;   // Only HTP v73 (SM8550/QCS8550/Q7790) has the thr>=3 HVX hazard.
+  if (g && g->wpackHvx > 0 && g->wpackHvx < 4) { if (srcOut) *srcOut = "v73-wpack"; return (int)g->wpackHvx; }
+  if (g && (needsV73Hvx2Name(g->key) || needsV73Hvx2Name(g->name))) { if (srcOut) *srcOut = "v73-auto"; return 2; }
+  if (graphName && needsV73Hvx2Name(string(graphName))) { if (srcOut) *srcOut = "v73-auto"; return 2; }
+  return 0;
+}
+static void applyGraphHvxThreads(const Graph* g, Qnn_GraphHandle_t gh, const char* graphName, const char* logTag) {
+  const char* src = nullptr;
+  const int hvx = resolveGraphHvxThreads(g, graphName, &src);
+  if (hvx <= 0 || !Q.graphSetConfig || !gh) return;
+  QnnHtpGraph_CustomConfig_t hc{};
+  hc.option = QNN_HTP_GRAPH_CONFIG_OPTION_NUM_HVX_THREADS;
+  hc.numHvxThreads = (uint64_t)hvx;
+  QnnGraph_Config_t gc{};
+  gc.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM;
+  gc.customConfig = &hc;
+  const QnnGraph_Config_t* cfgs[] = {&gc, nullptr};
+  Qnn_ErrorHandle_t e = Q.graphSetConfig(gh, cfgs);
+  logf("graph %s: graphSetConfig(NUM_HVX_THREADS=%d, %s) rc 0x%lx", logTag ? logTag : "", hvx, src ? src : "auto", (unsigned long)e);
+}
 
 // Vela 3-tier cadence- & multi-client-aware HMX inter-frame sleep timeout:
 // - idle release: 1000 us
@@ -980,9 +1103,14 @@ static Qnn_ErrorHandle_t powerSendOn(bool withHmx = true, bool* hmxSentOut = nul
   return e;
 }
 static int loadedCount();
+static int readyLoadedCount();
 static double gPowerVoteRetryAfterMs = 0.0;
 static int gPowerVoteFailStreak = 0;
 static bool gPowerRestartPending = false;
+static bool gPowerVoteEverOk = false;
+static bool gPowerVoteUnavailable = false;
+static bool gPowerVoteDeferUntilGraphLoad = false;
+static bool gPower0x32cbRecreatedOnce = false;
 // Caller holds gQnnMu.
 static bool recreatePowerConfigId(const char* why, Qnn_ErrorHandle_t failRc) {
   if (gPcidValid) {
@@ -1004,7 +1132,9 @@ static bool recreatePowerConfigId(const char* why, Qnn_ErrorHandle_t failRc) {
 }
 static void powerVote(bool on, const char* why) {
   if (!gPerf || on == gVoted) return;
-  if (on && why && strcmp(why, "job resumed") == 0 && now_ms() < gPowerVoteRetryAfterMs) return;
+  if (gPowerVoteUnavailable) return;
+  if (on && gPowerVoteDeferUntilGraphLoad) return;
+  if (on && why && strcmp(why, "graph loaded") != 0 && now_ms() < gPowerVoteRetryAfterMs) return;
   std::lock_guard<std::mutex> ql(gQnnMu);
   if (on && !gPcidValid) {
     uint32_t np = 0;
@@ -1016,15 +1146,42 @@ static void powerVote(bool on, const char* why) {
   if (on) {
     govReset();
     e = powerSendOn(true, &hs, &eh, &hmxNm);
-    if (e != QNN_SUCCESS && recreatePowerConfigId(why ? why : "ON", e)) {
-      e = powerSendOn(true, &hs, &eh, &hmxNm);
+    if (e != QNN_SUCCESS) {
+      const uint64_t code0 = QNN_GET_ERROR_CODE(e);
+      if (code0 == 0x32cb && !gPowerVoteEverOk && readyLoadedCount() == 0) {
+        gPowerVoteDeferUntilGraphLoad = true;
+        gPSRc = (unsigned long)e; gPSRcKnown = true;
+        logf("power: setPowerConfig returned rc 0x%lx before graph load (%s); deferring power votes until a graph loads (non-fatal)",
+             (unsigned long)e, why ? why : "ON");
+        return;
+      }
+      const bool isQ7790 = isExperimentalQ7790();
+      const bool allowRecreate = !(code0 == 0x32cb && gPower0x32cbRecreatedOnce);
+      bool recreated = false;
+      if (allowRecreate && recreatePowerConfigId(why ? why : "ON", e)) {
+        recreated = true;
+        if (code0 == 0x32cb) gPower0x32cbRecreatedOnce = true;
+        e = powerSendOn(true, &hs, &eh, &hmxNm);
+      }
+      const uint64_t code1 = QNN_GET_ERROR_CODE(e);
+      if (code1 == 0x32cb && (isQ7790 || (!gPowerVoteEverOk && recreated))) {
+        gPowerVoteUnavailable = true;
+        gPowerVoteFailStreak = 0;
+        gPowerRestartPending = false;
+        gPSRc = (unsigned long)e; gPSRcKnown = true;
+        logf("power: setPowerConfig rc 0x%lx persists%s -> disabling HTP power votes (non-fatal; graphs continue normally)",
+             (unsigned long)e, isQ7790 ? " on Q-7790" : " after config id recreate");
+        return;
+      }
     }
     gPSRc = (unsigned long)(e != QNN_SUCCESS ? e : eh); gPSRcKnown = true;
     if (e == QNN_SUCCESS) {
+      gPowerVoteEverOk = true;
+      gPower0x32cbRecreatedOnce = false;
       gPowerVoteFailStreak = 0; gPowerVoteRetryAfterMs = 0.0; gPowerRestartPending = false;
     } else {
       gPowerVoteRetryAfterMs = now_ms() + 2000.0;
-      if (loadedCount() > 0) {
+      if (readyLoadedCount() > 0 && !isExperimentalQ7790()) {
         gPowerVoteFailStreak++;
         if (gPowerVoteFailStreak >= 3 && !gPowerRestartPending) {
           logf("WARN power_vote ON failed %d times with loaded graph (HTP session stale): scheduling clean restart (exit 75) when idle", gPowerVoteFailStreak);
@@ -1069,16 +1226,25 @@ static string inferPowerModeName(const PowerSet& s) {
 static void powerLiveApply(const PowerSet& n, bool fromFile, const char* src) {
   winFlush("settings change");   // the window so far ran with the old settings
   gPS = n; gPSFile = fromFile; gPSGen++; gPowerModeName = inferPowerModeName(gPS); govReset();
-  if (isQnn && gPerf && gVoted) {
+  if (isQnn && gPerf && gVoted && !gPowerVoteUnavailable) {
     Qnn_ErrorHandle_t e, eh = QNN_SUCCESS; bool hs = false; string hmxNm; double t0 = now_ms();
     { std::lock_guard<std::mutex> ql(gQnnMu); e = powerSendOn(true, &hs, &eh, &hmxNm);
-      if (e != QNN_SUCCESS && recreatePowerConfigId("live apply", e)) { e = powerSendOn(true, &hs, &eh, &hmxNm); } }
+      if (e != QNN_SUCCESS && !(QNN_GET_ERROR_CODE(e) == 0x32cb && gPower0x32cbRecreatedOnce) &&
+          recreatePowerConfigId("live apply", e)) {
+        if (QNN_GET_ERROR_CODE(e) == 0x32cb) gPower0x32cbRecreatedOnce = true;
+        e = powerSendOn(true, &hs, &eh, &hmxNm);
+      }
+      if (QNN_GET_ERROR_CODE(e) == 0x32cb && isExperimentalQ7790()) {
+        gPowerVoteUnavailable = true;
+        logf("power: live apply rc 0x%lx on Q-7790 -> disabling HTP power votes (non-fatal)", (unsigned long)e);
+      }
+    }
     gPSRc = (unsigned long)(e != QNN_SUCCESS ? e : eh); gPSRcKnown = true;
     char hx[64] = ""; if (hs) snprintf(hx, sizeof hx, " hmx %s rc 0x%lx", hmxNm.c_str(), (unsigned long)eh);
     logf("power_vote LIVE %s gen %u (%s) rc 0x%lx%s, %.2f ms | wall %.3f", psDesc(gPS).c_str(), gPSGen, src, (unsigned long)e, hx, now_ms() - t0, wall_s()); }
   else { gPSRcKnown = false;
     logf("power_vote LIVE %s gen %u (%s) rc n/a: %s | wall %.3f", psDesc(gPS).c_str(), gPSGen, src,
-         !isQnn ? "stub backend, no QNN power infrastructure: not sent" : !gPerf ? "no HTP perf infrastructure: not sent" : "no client (not voted): sent with the next ON vote", wall_s()); }
+         !isQnn ? "stub backend, no QNN power infrastructure: not sent" : !gPerf || gPowerVoteUnavailable ? "HTP power votes unavailable: not sent" : "no client (not voted): sent with the next ON vote", wall_s()); }
   govLogCfg(src);
   diagFlushLog(true);
   diagWriteStatus(true); }
@@ -1181,11 +1347,19 @@ static bool govApply(int nk, const char* why) {
   const int ok_ = g.k; const uint32_t from = kGovLadder[g.k], to = kGovLadder[nk]; const char* dir = nk > g.k ? "up" : (nk < g.k ? "down" : "sync");
   if (optPowerStatsJobs > 0) winFlush("governor step");   // the power_win so far ran at the old corner (zero-syscall cached batW)
   g.k = nk; char rc[96]; bool ok = true;
-  if (isQnn && gPerf && gVoted) { double t0 = now_ms(); Qnn_ErrorHandle_t e;
+  if (isQnn && gPerf && gVoted && !gPowerVoteUnavailable) { double t0 = now_ms(); Qnn_ErrorHandle_t e;
     { std::lock_guard<std::mutex> ql(gQnnMu); e = powerSendOn(gHmxV2Auto && gPS.hmx == HMX_OFF);
-      if (e != QNN_SUCCESS && recreatePowerConfigId("governor step", e)) { e = powerSendOn(gHmxV2Auto && gPS.hmx == HMX_OFF); } }
+      if (e != QNN_SUCCESS && !(QNN_GET_ERROR_CODE(e) == 0x32cb && gPower0x32cbRecreatedOnce) &&
+          recreatePowerConfigId("governor step", e)) {
+        if (QNN_GET_ERROR_CODE(e) == 0x32cb) gPower0x32cbRecreatedOnce = true;
+        e = powerSendOn(gHmxV2Auto && gPS.hmx == HMX_OFF);
+      }
+      if (QNN_GET_ERROR_CODE(e) == 0x32cb && isExperimentalQ7790()) {
+        gPowerVoteUnavailable = true;
+      }
+    }
     gPSRc = (unsigned long)e; gPSRcKnown = true; ok = e == QNN_SUCCESS; snprintf(rc, sizeof rc, "rc 0x%lx, %.2f ms%s", (unsigned long)e, now_ms() - t0, ok ? "" : " REFUSED: corner kept, no down steps for 60 s"); }
-  else { const PowerSet E = psEff(); gGovLastSleep = E.sleep ? 1 : 0; gGovLastBus = E.bus; gGovLastMode = E.mode; snprintf(rc, sizeof rc, "rc n/a: %s", !isQnn ? "stub backend, not sent" : !gPerf ? "no HTP perf infrastructure" : "not voted, sent with the next ON vote"); }
+  else { const PowerSet E = psEff(); gGovLastSleep = E.sleep ? 1 : 0; gGovLastBus = E.bus; gGovLastMode = E.mode; snprintf(rc, sizeof rc, "rc n/a: %s", !isQnn ? "stub backend, not sent" : !gPerf || gPowerVoteUnavailable ? "HTP power votes unavailable" : "not voted, sent with the next ON vote"); }
   logf("power_gov STEP %u %s core %s 0x%X -> %s 0x%X%s | %s | %s | wall %.3f", ++g.nStep, dir, cName(from), from, cName(to), to, gPS.govRails ? " (bus follows)" : "", why, rc, wall_s());
   if (!ok) { g.k = ok_; g.holdUntil = now_ms() + 60000; g.probe = 0; gGovSleepRetryAt = g.holdUntil; }
   else gGovSleepRetryAt = 0.0;
@@ -1825,7 +1999,7 @@ static void allocVkTestCtx(Qnn_ContextHandle_t ctx, uint64_t bytes0, const Qnn_T
   else { e = Q.memRegister(ctx, &md, 1, &mh); if (e == QNN_SUCCESS) Q.memDeRegister(&mh, 1); }
   close(fd); VA.freeMem(VA.dev, vm, nullptr); gAllocVk = e == QNN_SUCCESS; gAllocName = gAllocVk ? "vk" : "rpcmem/fallback";
   logf("allocator: %s (vk SHARED_BUFFER self-test rc 0x%lx)", gAllocVk ? "vk dma-buf" : "rpcmem fallback", (unsigned long)e); }
-static void allocVkTest(Graph* g) { allocVkTestCtx(g->CTX, g->bytes[0], g->T[0], true); }
+static void allocVkTest(Graph* g) { allocVkTestCtx(g->CTX, g->inBytes[0] ? g->inBytes[0] : g->bytes[0], g->inT[0], true); }
 
 // ---------------- clients & persistent epoll state
 static int gEpFd = -1;
@@ -1838,9 +2012,10 @@ struct Client {
   bool sockInEp = false, kickInEp = false; uint32_t sockEpEv = UINT32_MAX;
   int fds[FSR4NPU_MAXT]; uint64_t fdSize[FSR4NPU_MAXT]; void* map[FSR4NPU_MAXT]; int nfd = 0;
   bool ready = false; uint32_t nt = 0; fsr4npu_tdesc t[FSR4NPU_MAXT];
-  Qnn_MemHandle_t mh[FSR4NPU_MAXT]; Qnn_Tensor_t qt[FSR4NPU_MAXT]; bool regDma[FSR4NPU_MAXT];
-  bool alt = false; fsr4npu_tdesc tAlt{}; Qnn_MemHandle_t mhAlt = nullptr; Qnn_Tensor_t qtAlt{};   // ping-pong input slot 1 (F_PINGPONG)
-  bool alt2 = false; fsr4npu_tdesc tAlt2{}; Qnn_MemHandle_t mhAlt2 = nullptr; Qnn_Tensor_t qtAlt2{};   // 3-deep input slot 2 (F_PINGPONG3)
+  Qnn_MemHandle_t mh[FSR4NPU_MAXT]{}; Qnn_Tensor_t qt[FSR4NPU_MAXT]{}; bool regDma[FSR4NPU_MAXT]{};
+  Qnn_MemHandle_t mhIn[kMaxInTensors]{}; Qnn_Tensor_t qtIn[kMaxInTensors]{};
+  bool alt = false; fsr4npu_tdesc tAlt{}; Qnn_MemHandle_t mhInAlt[kMaxInTensors]{}; Qnn_Tensor_t qtInAlt[kMaxInTensors]{};   // ping-pong input slot 1 (F_PINGPONG)
+  bool alt2 = false; fsr4npu_tdesc tAlt2{}; Qnn_MemHandle_t mhInAlt2[kMaxInTensors]{}; Qnn_Tensor_t qtInAlt2[kMaxInTensors]{};   // 3-deep input slot 2 (F_PINGPONG3)
   bool altOut = false; uint64_t offOut1 = 0; Qnn_MemHandle_t mhOut1[FSR4NPU_MAXT]{}; Qnn_Tensor_t qtOut1[FSR4NPU_MAXT]{};   // output slot 1 (F_PINGPONG_OUT)
   void* rpcBase = nullptr; VkDeviceMemory vkMem = 0;
 #ifdef __ANDROID__
@@ -1880,7 +2055,7 @@ static inline void pushCap(vector<double>& v, double x, size_t cap = 4096) {
 }
 static vector<Client*> clients; static int clientSeq = 0, clientsDone = 0; static bool gExiting = false;
 static inline bool isFgName(const string& name) {
-  return strncmp(name.c_str(), "mlfi_", 5) == 0 || strncmp(name.c_str(), "rife", 4) == 0;
+  return strncmp(name.c_str(), "mlfi_", 5) == 0 || strncmp(name.c_str(), "rife", 4) == 0 || strncmp(name.c_str(), "anvil_", 6) == 0;
 }
 static bool hasPendingSrKick() {
   if (gEpFd < 0 || clients.size() <= 1) return false;
@@ -1921,15 +2096,26 @@ static string fdLink(int fd) { char p[64], l[160] = {0}; snprintf(p, sizeof p, "
 static void stat3(const char* k, vector<double> v, string& out) { if (v.empty()) return; sort(v.begin(), v.end()); char b[160];
   snprintf(b, sizeof b, " %s p50 %.3f p90 %.3f max %.3f ms", k, v[v.size() / 2], v[v.size() * 9 / 10], v.back()); out += b; }
 
+static void syncActiveExecClients() {
+  int n = 0;
+  for (Client* cl : clients) if (cl->registered) n++;
+  gActiveExecClients.store(n, std::memory_order_release);
+}
 static void unreg(Client* c) {
-  bool anyH = c->mhAlt != nullptr || c->mhAlt2 != nullptr; for (uint32_t k = 0; k < FSR4NPU_MAXT; k++) anyH = anyH || c->mh[k] || c->mhOut1[k];
+  bool anyH = false;
+  for (uint32_t j = 0; j < kMaxInTensors; j++) anyH = anyH || c->mhIn[j] || c->mhInAlt[j] || c->mhInAlt2[j];
+  for (uint32_t k = 0; k < FSR4NPU_MAXT; k++) anyH = anyH || c->mh[k] || c->mhOut1[k];
   std::unique_lock<std::mutex> ql(gQnnMu, std::defer_lock); if (isQnn && anyH) ql.lock();   // a client that never reached its context has nothing to deregister and does not wait for a load
   c->registered = false;
+  syncActiveExecClients();
+  for (uint32_t j = 0; j < kMaxInTensors; j++) {
+    if (isQnn && c->mhIn[j]) { Qnn_ErrorHandle_t e = Q.memDeRegister(&c->mhIn[j], 1); if (e != QNN_SUCCESS) logf("client %d memDeRegister in[%u] rc 0x%lx", c->id, j, (unsigned long)e); c->mhIn[j] = nullptr; }
+    if (isQnn && c->mhInAlt[j]) { Qnn_ErrorHandle_t e = Q.memDeRegister(&c->mhInAlt[j], 1); if (e != QNN_SUCCESS) logf("client %d memDeRegister in1[%u] rc 0x%lx", c->id, j, (unsigned long)e); c->mhInAlt[j] = nullptr; }
+    if (isQnn && c->mhInAlt2[j]) { Qnn_ErrorHandle_t e = Q.memDeRegister(&c->mhInAlt2[j], 1); if (e != QNN_SUCCESS) logf("client %d memDeRegister in2[%u] rc 0x%lx", c->id, j, (unsigned long)e); c->mhInAlt2[j] = nullptr; }
+  }
   for (uint32_t k = 0; k < FSR4NPU_MAXT; k++) {
     if (isQnn && c->mh[k]) { Qnn_ErrorHandle_t e = Q.memDeRegister(&c->mh[k], 1); if (e != QNN_SUCCESS) logf("client %d memDeRegister %u rc 0x%lx", c->id, k, (unsigned long)e); c->mh[k] = nullptr; }
   }
-  if (isQnn && c->mhAlt) { Qnn_ErrorHandle_t e = Q.memDeRegister(&c->mhAlt, 1); if (e != QNN_SUCCESS) logf("client %d memDeRegister in1 rc 0x%lx", c->id, (unsigned long)e); c->mhAlt = nullptr; }
-  if (isQnn && c->mhAlt2) { Qnn_ErrorHandle_t e = Q.memDeRegister(&c->mhAlt2, 1); if (e != QNN_SUCCESS) logf("client %d memDeRegister in2 rc 0x%lx", c->id, (unsigned long)e); c->mhAlt2 = nullptr; }
   for (uint32_t k = 0; k < FSR4NPU_MAXT; k++) if (isQnn && c->mhOut1[k]) { Qnn_ErrorHandle_t e = Q.memDeRegister(&c->mhOut1[k], 1); if (e != QNN_SUCCESS) logf("client %d memDeRegister out1 %u rc 0x%lx", c->id, k, (unsigned long)e); c->mhOut1[k] = nullptr; }
   c->alt = false; c->alt2 = false; c->altOut = false;
   if (ql.owns_lock()) ql.unlock();
@@ -1994,46 +2180,56 @@ static void noteQnnError(const char* op, Qnn_ErrorHandle_t e, double elapsedMs) 
 }
 static int registerTensors(Client* c, uint32_t flags) {
   std::unique_lock<std::mutex> ql(gQnnMu, std::defer_lock); if (isQnn) ql.lock();
-  for (uint32_t k = 0; k < c->nt; k++) {
-    int i = (int)c->t[k].fd_idx;
-    if (!isQnn) { if (!c->map[i]) { c->map[i] = mmap(nullptr, c->fdSize[i], PROT_READ | PROT_WRITE, MAP_SHARED, c->fds[i], 0); if (c->map[i] == MAP_FAILED) { c->map[i] = nullptr; logf("client %d mmap fd %d failed: %s", c->id, c->fds[i], strerror(errno)); return E_FD; } } continue; }
-    if ((flags & F_REGDMA) && !c->regDma[i]) { int r = rRegDma ? rRegDma(c->fds[i], (uint32_t)c->fdSize[i]) : -1; logf("client %d remote_register_dma_handle fd %d size %llu rc %d", c->id, c->fds[i], (unsigned long long)c->fdSize[i], r); c->regDma[i] = true; }
+  if (!isQnn) {
+    for (uint32_t k = 0; k < c->nt; k++) {
+      int i = (int)c->t[k].fd_idx;
+      if (!c->map[i]) { c->map[i] = mmap(nullptr, c->fdSize[i], PROT_READ | PROT_WRITE, MAP_SHARED, c->fds[i], 0); if (c->map[i] == MAP_FAILED) { c->map[i] = nullptr; logf("client %d mmap fd %d failed: %s", c->id, c->fds[i], strerror(errno)); return E_FD; } }
+    }
+    return S_OK;
+  }
+  auto regOne = [&](const Qnn_Tensor_t& tmpl, int fdIdx, uint64_t off, Qnn_MemHandle_t& outMh, Qnn_Tensor_t& outQt, const char* label) -> int {
+    if ((flags & F_REGDMA) && !c->regDma[fdIdx]) { int r = rRegDma ? rRegDma(c->fds[fdIdx], (uint32_t)c->fdSize[fdIdx]) : -1; logf("client %d remote_register_dma_handle fd %d size %llu rc %d", c->id, c->fds[fdIdx], (unsigned long long)c->fdSize[fdIdx], r); c->regDma[fdIdx] = true; }
     Qnn_MemDescriptor_t md = QNN_MEM_DESCRIPTOR_INIT; QnnMemHtp_Descriptor_t hd; memset(&hd, 0, sizeof hd);
-    c->qt[k] = c->g->T[k]; md.memShape = {c->g->T[k].v1.rank, c->g->T[k].v1.dimensions, nullptr}; md.dataType = c->g->T[k].v1.dataType;
-    hd.type = QNN_HTP_MEM_SHARED_BUFFER; hd.size = c->fdSize[i]; hd.sharedBufferConfig.fd = c->fds[i]; hd.sharedBufferConfig.offset = c->t[k].off;
+    outQt = tmpl; md.memShape = {tmpl.v1.rank, tmpl.v1.dimensions, nullptr}; md.dataType = tmpl.v1.dataType;
+    hd.type = QNN_HTP_MEM_SHARED_BUFFER; hd.size = c->fdSize[fdIdx]; hd.sharedBufferConfig.fd = c->fds[fdIdx]; hd.sharedBufferConfig.offset = off;
     md.memType = QNN_MEM_TYPE_CUSTOM; md.customInfo = &hd; Qnn_MemHandle_t mh = nullptr;
     double rt0 = now_ms();
     Qnn_ErrorHandle_t e = Q.memRegister(c->g->CTX, &md, 1, &mh);
-    logf("client %d memRegister tensor %u SHARED_BUFFER fd %d size %llu offset %llu rc 0x%lx", c->id, k, c->fds[i], (unsigned long long)c->fdSize[i], (unsigned long long)c->t[k].off, (unsigned long)e);
+    logf("client %d memRegister %s SHARED_BUFFER fd %d size %llu offset %llu rc 0x%lx", c->id, label, c->fds[fdIdx], (unsigned long long)c->fdSize[fdIdx], (unsigned long long)off, (unsigned long)e);
     if (e != QNN_SUCCESS) { if (c->g->st == Graph::LOADED) noteQnnError("memRegister", e, now_ms() - rt0); return E_REGISTER; }
-    c->mh[k] = mh; c->qt[k].v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE; c->qt[k].v1.memHandle = mh;
+    outMh = mh; outQt.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE; outQt.v1.memHandle = mh;
+    return S_OK;
+  };
+  const uint32_t nIn = c->g->nIn;
+  for (uint32_t j = 0; j < nIn; j++) {
+    char lbl[32]; snprintf(lbl, sizeof lbl, nIn == 1 ? "tensor 0" : "in[%u]", j);
+    int st = regOne(c->g->inT[j], (int)c->t[0].fd_idx, c->t[0].off + c->g->inRelOff[j], c->mhIn[j], c->qtIn[j], lbl);
+    if (st != S_OK) return st;
   }
-  if (c->alt && isQnn) {   // input slot 1 = graph input tensor 0 at tAlt.off of the same buffer
-    int i = (int)c->tAlt.fd_idx; Qnn_MemDescriptor_t md = QNN_MEM_DESCRIPTOR_INIT; QnnMemHtp_Descriptor_t hd; memset(&hd, 0, sizeof hd);
-    c->qtAlt = c->g->T[0]; md.memShape = {c->g->T[0].v1.rank, c->g->T[0].v1.dimensions, nullptr}; md.dataType = c->g->T[0].v1.dataType;
-    hd.type = QNN_HTP_MEM_SHARED_BUFFER; hd.size = c->fdSize[i]; hd.sharedBufferConfig.fd = c->fds[i]; hd.sharedBufferConfig.offset = c->tAlt.off;
-    md.memType = QNN_MEM_TYPE_CUSTOM; md.customInfo = &hd; Qnn_MemHandle_t mh = nullptr; Qnn_ErrorHandle_t e = Q.memRegister(c->g->CTX, &md, 1, &mh);
-    logf("client %d memRegister input slot 1 SHARED_BUFFER fd %d offset %llu rc 0x%lx", c->id, c->fds[i], (unsigned long long)c->tAlt.off, (unsigned long)e);
-    if (e != QNN_SUCCESS) return E_REGISTER;
-    c->mhAlt = mh; c->qtAlt.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE; c->qtAlt.v1.memHandle = mh;
+  c->qt[0] = c->qtIn[0];
+  for (uint32_t k = 1; k < c->nt; k++) {
+    char lbl[32]; snprintf(lbl, sizeof lbl, "tensor %u", k);
+    int st = regOne(c->g->T[k], (int)c->t[k].fd_idx, c->t[k].off, c->mh[k], c->qt[k], lbl);
+    if (st != S_OK) return st;
   }
-  if (c->alt2 && isQnn) {   // input slot 2 = graph input tensor 0 at tAlt2.off of the same buffer (F_PINGPONG3)
-    int i = (int)c->tAlt2.fd_idx; Qnn_MemDescriptor_t md = QNN_MEM_DESCRIPTOR_INIT; QnnMemHtp_Descriptor_t hd; memset(&hd, 0, sizeof hd);
-    c->qtAlt2 = c->g->T[0]; md.memShape = {c->g->T[0].v1.rank, c->g->T[0].v1.dimensions, nullptr}; md.dataType = c->g->T[0].v1.dataType;
-    hd.type = QNN_HTP_MEM_SHARED_BUFFER; hd.size = c->fdSize[i]; hd.sharedBufferConfig.fd = c->fds[i]; hd.sharedBufferConfig.offset = c->tAlt2.off;
-    md.memType = QNN_MEM_TYPE_CUSTOM; md.customInfo = &hd; Qnn_MemHandle_t mh = nullptr; Qnn_ErrorHandle_t e = Q.memRegister(c->g->CTX, &md, 1, &mh);
-    logf("client %d memRegister input slot 2 SHARED_BUFFER fd %d offset %llu rc 0x%lx", c->id, c->fds[i], (unsigned long long)c->tAlt2.off, (unsigned long)e);
-    if (e != QNN_SUCCESS) return E_REGISTER;
-    c->mhAlt2 = mh; c->qtAlt2.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE; c->qtAlt2.v1.memHandle = mh;
+  if (c->alt) {   // input slot 1 = graph input tensor(s) at tAlt.off of the same buffer
+    for (uint32_t j = 0; j < nIn; j++) {
+      char lbl[32]; snprintf(lbl, sizeof lbl, nIn == 1 ? "input slot 1" : "input slot 1[%u]", j);
+      int st = regOne(c->g->inT[j], (int)c->tAlt.fd_idx, c->tAlt.off + c->g->inRelOff[j], c->mhInAlt[j], c->qtInAlt[j], lbl);
+      if (st != S_OK) return st;
+    }
   }
-  if (c->altOut && isQnn) for (uint32_t k = 1; k < c->nt; k++) {   // output slot 1 = the graph outputs at offOut1 (+ offsets relative to output 0)
-    int i = (int)c->t[k].fd_idx; Qnn_MemDescriptor_t md = QNN_MEM_DESCRIPTOR_INIT; QnnMemHtp_Descriptor_t hd; memset(&hd, 0, sizeof hd);
-    c->qtOut1[k] = c->g->T[k]; md.memShape = {c->g->T[k].v1.rank, c->g->T[k].v1.dimensions, nullptr}; md.dataType = c->g->T[k].v1.dataType;
-    hd.type = QNN_HTP_MEM_SHARED_BUFFER; hd.size = c->fdSize[i]; hd.sharedBufferConfig.fd = c->fds[i]; hd.sharedBufferConfig.offset = c->offOut1 + (c->t[k].off - c->t[1].off);
-    md.memType = QNN_MEM_TYPE_CUSTOM; md.customInfo = &hd; Qnn_MemHandle_t mh = nullptr; Qnn_ErrorHandle_t e = Q.memRegister(c->g->CTX, &md, 1, &mh);
-    logf("client %d memRegister output %u slot 1 SHARED_BUFFER fd %d offset %llu rc 0x%lx", c->id, k, c->fds[i], (unsigned long long)hd.sharedBufferConfig.offset, (unsigned long)e);
-    if (e != QNN_SUCCESS) return E_REGISTER;
-    c->mhOut1[k] = mh; c->qtOut1[k].v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE; c->qtOut1[k].v1.memHandle = mh;
+  if (c->alt2) {   // input slot 2 = graph input tensor(s) at tAlt2.off of the same buffer (F_PINGPONG3)
+    for (uint32_t j = 0; j < nIn; j++) {
+      char lbl[32]; snprintf(lbl, sizeof lbl, nIn == 1 ? "input slot 2" : "input slot 2[%u]", j);
+      int st = regOne(c->g->inT[j], (int)c->tAlt2.fd_idx, c->tAlt2.off + c->g->inRelOff[j], c->mhInAlt2[j], c->qtInAlt2[j], lbl);
+      if (st != S_OK) return st;
+    }
+  }
+  if (c->altOut) for (uint32_t k = 1; k < c->nt; k++) {   // output slot 1 = the graph outputs at offOut1 (+ offsets relative to output 0)
+    char lbl[32]; snprintf(lbl, sizeof lbl, "output %u slot 1", k);
+    int st = regOne(c->g->T[k], (int)c->t[k].fd_idx, c->offOut1 + (c->t[k].off - c->t[1].off), c->mhOut1[k], c->qtOut1[k], lbl);
+    if (st != S_OK) return st;
   }
   return S_OK;
 }
@@ -2073,16 +2269,16 @@ static void dtHashOut(Client* c, uint64_t* h) { const uint8_t* b = (const uint8_
 // pages) wins over memory. dc civac by VA on our read-only mapping acts on the physical line, so every such copy is gone
 // before QnnGraph_execute; lines filled after it come from memory (the GPU has finished writing). The CPU never writes the
 // buffer after cleanFd, so civac never writes back data.
-static int gStInv = -1, gStDiag = 0, gCivacThreads = -1; static vector<uint8_t> gStA;
+static int gStInv = -1, gStDiag = 0, gCivacThreads = -1; static int64_t gCivacMinBytes = -1; static vector<uint8_t> gStA;
 static void civacRange(const uint8_t* p, uint64_t n) {
   civac4x((uintptr_t)p, (uintptr_t)p + n);
   dsb_sy();
 }
-// Lock-free 2-ended 16 KB work-stealing CivacPool with SYS_futex wakeup & 150 us bounded steal:
+// Lock-free 2-ended 16 KB work-stealing CivacPool with SYS_futex wakeup & 80 us bounded steal:
 // - Pins daemon main thread to pick[0] (CPU 4 on RP6) and helpers[0] to pick[1] (CPU 5) -> zero self-collision.
-// - Threshold >= 4 MiB so 540p/648p/720p SR & all FG graphs run single-threaded 4x-unrolled on Nice=-10 CPU 4.
+// - Threshold >= 512 KiB (default, FSR4NPUD_CIVAC_MIN_BYTES) so 720p/540p SR & FG inputs also get 2-thread dc civac.
 // - Main drains from front, helper drains from back in 16 KB chunks (4 KB abort checks); if helper is preempted
-//   >150 us, main idempotently steals [workFront, hDone) in ~1 us and proceeds (inval max: 5.75 ms -> <0.35 ms).
+//   >80 us, main idempotently steals [workFront, hDone) in ~1 us and proceeds (inval max: 5.75 ms -> <0.35 ms).
 struct CivacPool {
   static constexpr uintptr_t kChunk = 16384;
   static constexpr uintptr_t kAbortStep = 4096;
@@ -2255,16 +2451,25 @@ static void civac(const uint8_t* p, uint64_t n) {
   if (gCivacThreads < 0) {
     const char* e = getenv("FSR4NPUD_CIVAC_THREADS");
     gCivacThreads = e ? max(1, min(4, atoi(e))) : 2;
+    const char* mb = getenv("FSR4NPUD_CIVAC_MIN_BYTES");
+    if (mb && *mb) {
+      char* endp = nullptr;
+      long long v = strtoll(mb, &endp, 10);
+      gCivacMinBytes = (endp != mb && v >= 0) ? (int64_t)v : 524288LL;
+    } else {
+      gCivacMinBytes = 524288LL;   // 512 KiB default
+    }
+    logf("civac: threads=%d min_bytes=%lld", gCivacThreads, (long long)gCivacMinBytes);
   }
-  if (gCivacThreads >= 2 && n >= 4194304ull) gCivacPool.run(p, n, gCivacThreads);
+  if (gCivacThreads >= 2 && n >= (uint64_t)gCivacMinBytes) gCivacPool.run(p, n, gCivacThreads);
   else civacRange(p, n);
 }
 static long gPhaseBad = 0;
 static int execute(Client* c, double* exMs, int inSlot = 0, int outSlot = 0, int phase = 0, bool noCivac = false) {
-  const Qnn_Tensor_t* qin = &c->qt[0];
+  const Qnn_Tensor_t* qin = c->qtIn;
   uint64_t inOff = c->t[0].off;
-  if (inSlot == 2 && c->alt2) { qin = &c->qtAlt2; inOff = c->tAlt2.off; }
-  else if (inSlot == 1 && c->alt) { qin = &c->qtAlt; inOff = c->tAlt.off; }
+  if (inSlot == 2 && c->alt2) { qin = c->qtInAlt2; inOff = c->tAlt2.off; }
+  else if (inSlot == 1 && c->alt) { qin = c->qtInAlt; inOff = c->tAlt.off; }
   const bool o1 = (outSlot != 0) && c->altOut; Qnn_Tensor_t* qout = o1 ? &c->qtOut1[1] : &c->qt[1];   // ping-pong output
   if (dtHash < 0) { dtHash = getenv("FSR4NPUD_HASH_OUTPUT") ? atoi(getenv("FSR4NPUD_HASH_OUTPUT")) : 0; dtRerun = getenv("FSR4NPUD_RERUN") ? atoi(getenv("FSR4NPUD_RERUN")) : 0;
     dtSync = getenv("FSR4NPUD_DMABUF_SYNC") ? atoi(getenv("FSR4NPUD_DMABUF_SYNC")) : 0; logf("debug options: output hash %d, rerun %d, dma-buf sync %d", dtHash, dtRerun, dtSync); }
@@ -2287,8 +2492,8 @@ static int execute(Client* c, double* exMs, int inSlot = 0, int outSlot = 0, int
   if (isQnn) { Qnn_GraphHandle_t GH = c->g->G; Qnn_Tensor_t pin, pout;
     if (c->g->ng > 1) {   // ANF family: the graph and the tensor ids of this frame's jitter phase
       if (phase < 0 || phase >= c->g->ng) { if (gPhaseBad++ % 100 == 0) logf("client %d phase %d >= %d graphs: phase 0 (%ld so far)", c->id, phase, c->g->ng, gPhaseBad); phase = 0; }
-      GH = c->g->GP[phase]; pin = *qin; pin.v1.id = c->g->TP[phase][0].v1.id; pin.v1.name = c->g->TP[phase][0].v1.name; pout = *qout; pout.v1.id = c->g->TP[phase][1].v1.id; pout.v1.name = c->g->TP[phase][1].v1.name; qin = &pin; qout = &pout; }
-    Qnn_ErrorHandle_t e = Q.graphExecute(GH, qin, 1, qout, c->nt - 1, nullptr, nullptr);
+      GH = c->g->GP[phase]; pin = qin[0]; pin.v1.id = c->g->TP[phase][0].v1.id; pin.v1.name = c->g->TP[phase][0].v1.name; pout = *qout; pout.v1.id = c->g->TP[phase][1].v1.id; pout.v1.name = c->g->TP[phase][1].v1.name; qin = &pin; qout = &pout; }
+    Qnn_ErrorHandle_t e = Q.graphExecute(GH, qin, c->g->nIn, qout, c->nt - 1, nullptr, nullptr);
     if (e != QNN_SUCCESS) {
       const double errEl = now_ms() - t0;
       logf("client %d graphExecute rc 0x%lx (%.2f ms)", c->id, (unsigned long)e, errEl);
@@ -2301,7 +2506,7 @@ static int execute(Client* c, double* exMs, int inSlot = 0, int outSlot = 0, int
     if (dh) { dtHashOut(c, hB);
       { uint64_t h1[FSR4NPU_MAXT], h5[FSR4NPU_MAXT]; usleep(1000); dtHashOut(c, h1); usleep(4000); dtHashOut(c, h5);
         bool l1 = h1[1] != hB[1] || h1[2] != hB[2], l5 = h5[1] != h1[1] || h5[2] != h1[2]; if (l1 || l5) logf("late output change: client %d frame %ld late1 %d late5 %d", c->id, c->frames, (int)l1, (int)l5); }
-      if (dtRerun) { Q.graphExecute(c->g->G, qin, 1, &c->qt[1], c->nt - 1, nullptr, nullptr); dtHashOut(c, hC); }
+      if (dtRerun) { Q.graphExecute(c->g->G, qin, c->g->nIn, &c->qt[1], c->nt - 1, nullptr, nullptr); dtHashOut(c, hC); }
       logf("output hash: client %d frame %ld in %016llx in_after %016llx o0 %016llx o1 %016llx%s r_o0 %016llx r_o1 %016llx ex %.3f", c->id, c->frames, (unsigned long long)hA[0], (unsigned long long)hB[0],
            (unsigned long long)hB[1], (unsigned long long)hB[2], dtRerun ? ((hC[1] != hB[1] || hC[2] != hB[2]) ? " RERUN_DIFF" : " rerun_same") : "", (unsigned long long)hC[1], (unsigned long long)hC[2], now_ms() - t0); } }
   else {
@@ -2500,7 +2705,9 @@ static void handleMsg(Client* c) {
   if (c->g->st == Graph::FAILED && (m.type == M_HELLO || m.type == M_SETUP || m.type == M_ALLOC)) {   // a bad graph answers at once: its client goes on without the NPU, the other sockets are not touched
     for (int i = 0; i < nfd; i++) close(fds[i]); sendErr(c, E_SYS, m.seq, "graph file missing or bad"); dropClient(c, "graph not available"); clientsDone--; return; }
   switch (m.type) {
-  case M_HELLO: { fsr4npu_msg r; msgInit(r, M_INFO); r.ntensors = c->g->nt; r.v[0] = isQnn ? B_QNN : B_STUB; for (uint32_t k = 0; k < c->g->nt; k++) r.t[k].bytes = c->g->bytes[k];
+  case M_HELLO: { fsr4npu_msg r; msgInit(r, M_INFO); r.ntensors = c->g->nt; r.v[0] = isQnn ? B_QNN : B_STUB; r.v[1] = c->g->nIn;
+    for (uint32_t j = 0; j < c->g->nIn && j < kMaxInTensors; j++) r.v[2 + j] = c->g->inBytes[j];
+    for (uint32_t k = 0; k < c->g->nt; k++) r.t[k].bytes = c->g->bytes[k];
     snprintf(r.text, sizeof r.text, "%s", c->g->name.c_str()); for (int i = 0; i < nfd; i++) close(fds[i]); sendMsg(c, r); break; }
   case M_SETUP: {
     int kick = -1, done = -1, nbuf = nfd;
@@ -2511,7 +2718,7 @@ static void handleMsg(Client* c) {
     c->fgHiprio = (m.flags & F_FG_HIPRIO) != 0 || (c->g && isFgName(c->g->name));
     const bool now = c->g->st == Graph::LOADED;   // not loaded yet: registered when the load ends
     int st = now ? registerTensors(c, m.flags) : S_OK; if (st) { unreg(c); sendErr(c, st, 0, "register failed"); break; }
-    c->registered = now; c->ready = true; fsr4npu_msg r; msgInit(r, M_SETUP_OK); r.ntensors = c->nt; for (uint32_t k = 0; k < c->nt; k++) r.t[k] = c->t[k]; sendMsg(c, r);
+    c->registered = now; syncActiveExecClients(); c->ready = true; fsr4npu_msg r; msgInit(r, M_SETUP_OK); r.ntensors = c->nt; for (uint32_t k = 0; k < c->nt; k++) r.t[k] = c->t[k]; sendMsg(c, r);
     logf("client %d SETUP ok: %d buffer fd(s), %u tensors, eventfd %s", c->id, nbuf, c->nt, kick >= 0 ? "yes" : "no"); break; }
   case M_ALLOC: {
     int kick = -1, done = -1; if (m.flags & F_EFD) { if (nfd != 2) { for (int i = 0; i < nfd; i++) close(fds[i]); sendErr(c, E_PROTO, 0, "ALLOC F_EFD needs 2 eventfds"); break; } kick = fds[0]; done = fds[1]; }
@@ -2563,6 +2770,7 @@ static void handleMsg(Client* c) {
     const bool now = c->g->st == Graph::LOADED;   // not loaded yet: registered when the load ends; the client has its buffer now
     int st = now ? registerTensors(c, 0) : S_OK; if (st) { unreg(c); sendErr(c, st, 0, "register failed"); break; }
     c->registered = now;
+    syncActiveExecClients();
     if (isQnn) {
       void* m = mmap(nullptr, tot, PROT_READ, MAP_SHARED | MAP_POPULATE, c->fds[0], 0);
       if (m == MAP_FAILED) m = mmap(nullptr, tot, PROT_READ, MAP_SHARED, c->fds[0], 0);
@@ -2618,8 +2826,8 @@ static void onKick(Client* c) {
 
 // ---------------- loader thread: file reads and context create/free, never on the frame path. The main thread owns the graph states; a job and its result pass through a locked queue.
 enum JobType { J_INFO, J_LOAD, J_UNLOAD };
-struct Job { JobType type; Graph* g; };
-struct Result { Qnn_GraphHandle_t gp[64] = {}; JobType type = J_INFO; Graph* g = nullptr; bool ok = false, ctxFail = false; double ms = 0; Parsed p; Qnn_ContextHandle_t ctx = nullptr; Qnn_GraphHandle_t gh = nullptr; };
+struct Job { JobType type; Graph* g; bool allowInitAccel = false; };
+struct Result { Qnn_GraphHandle_t gp[64] = {}; JobType type = J_INFO; Graph* g = nullptr; bool ok = false, ctxFail = false, allowInitAccel = false, inMultiCtxGroup = false, isMultiCtxRoot = false; double ms = 0; Parsed p; Qnn_ContextHandle_t ctx = nullptr; Qnn_GraphHandle_t gh = nullptr; };
 static std::mutex gJobMu; static std::condition_variable gJobCv; static deque<Job> gJobs; static deque<Result*> gResults; static bool gJobQuit = false; static int gWakeFd = -1;
 // gLoadStart is declared earlier alongside gExecStart so govApply can defer RPCs during active loads/unloads.
 #ifdef FSR4NPUD_AS_LIBRARY
@@ -2674,39 +2882,156 @@ static void applyLibraryPreset() {  // main thread, never run QNN work on the AP
   if (!psEq(ps, gPS)) powerLiveApply(ps, false, "library preset");
 }
 #endif
-static void post(JobType t, Graph* g) { std::lock_guard<std::mutex> l(gJobMu); gJobs.push_back({t, g}); gJobCv.notify_one(); }
-static Qnn_ErrorHandle_t createCtxWithShareRes(const void* bin, size_t sz, Qnn_ContextHandle_t* outCtx, const char* tag) {
-  bool shareTriedFailed = false;
-  if (gShareResSupport.load(std::memory_order_relaxed)) {
-    QnnHtpContext_CustomConfig_t hc[2];
-    memset(hc, 0, sizeof hc);
-    hc[0].option = QNN_HTP_CONTEXT_CONFIG_OPTION_SHARE_RESOURCES;
-    hc[0].shareResources = true;
-    hc[1].option = QNN_HTP_CONTEXT_CONFIG_OPTION_SHARE_RESOURCES_OPTIMIZATION_TYPE;
-    hc[1].shareResOptType = (gHtpArch >= 81) ? CONCURRENT_OPTIMIZATION : SEQUENTIAL_WITHOUT_VA_OPTIMIZATION;
-    QnnContext_Config_t cc[2] = {QNN_CONTEXT_CONFIG_INIT, QNN_CONTEXT_CONFIG_INIT};
-    cc[0].option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM; cc[0].customConfig = &hc[0];
-    cc[1].option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM; cc[1].customConfig = &hc[1];
-    const QnnContext_Config_t* cfgs[] = {&cc[0], &cc[1], nullptr};
-    Qnn_ErrorHandle_t e = Q.contextCreateFromBinary(BE, DV, cfgs, bin, sz, outCtx, nullptr);
-    if (e == QNN_SUCCESS) return e;
-    const uint64_t code = QNN_GET_ERROR_CODE(e);
-    const bool unsupported = (code == QNN_COMMON_ERROR_NOT_SUPPORTED || code == QNN_COMMON_ERROR_INVALID_ARGUMENT ||
-                              code == 0x1392 || code == 0x1770 || code == 0x32c9);
-    logf("graph %s: SHARE_RESOURCES (%s) rejected rc 0x%lx -> falling back to default context config%s",
-         tag, gHtpArch >= 81 ? "CONCURRENT_OPTIMIZATION" : "SEQUENTIAL_WITHOUT_VA_OPTIMIZATION", (unsigned long)e,
-         unsupported ? " (disabling SHARE_RESOURCES)" : " (transient, keeping SHARE_RESOURCES enabled)");
-    if (unsupported) gShareResSupport.store(0, std::memory_order_relaxed);
-    *outCtx = nullptr;
-    shareTriedFailed = true;
+static void post(JobType t, Graph* g, bool allowInitAccel = false) { std::lock_guard<std::mutex> l(gJobMu); gJobs.push_back({t, g, allowInitAccel}); gJobCv.notify_one(); }
+// Caller holds gCtxLifeMu (or runs during shutdown after loader thread has joined).
+static void multiCtxOnFreeHandle(Qnn_ContextHandle_t ctx, bool inGroup, bool isRoot) {
+  if (!inGroup) return;
+  if (isRoot || (ctx && ctx == gMultiCtxGroup.root)) {
+    gMultiCtxGroup.root = nullptr;
+    gMultiCtxGroup.rootAlive = false;
   }
-  if (shareTriedFailed && loadedCount() == 0) usleep(100000);
-  Qnn_ErrorHandle_t e = Q.contextCreateFromBinary(BE, DV, nullptr, bin, sz, outCtx, nullptr);
-  if (QNN_GET_ERROR_CODE(e) == 0x36b1) {
-    logf("graph %s: contextCreateFromBinary transient rc 0x%lx -> retrying once after 150 ms", tag, (unsigned long)e);
+  if (gMultiCtxGroup.memberCount > 0) gMultiCtxGroup.memberCount--;
+  if (gMultiCtxGroup.memberCount == 0) {
+    gMultiCtxGroup.root = nullptr;
+    gMultiCtxGroup.rootAlive = false;
+    gMultiCtxGroup.maxSpillFill = 0;
+  }
+}
+static Qnn_ErrorHandle_t createCtxWithShareRes(const void* bin, size_t sz, uint64_t graphSpillBytes,
+                                               bool allowInitAccel, Qnn_ContextHandle_t* outCtx,
+                                               bool* outInGroup, bool* outIsRoot, const char* tag) {
+  *outCtx = nullptr;
+  *outInGroup = false;
+  *outIsRoot = false;
+  // INIT_ACCELERATION utilizes all DSP threads during deserialization; keep it strictly OFF whenever any client can execute concurrently.
+  const bool wantInitAccel = allowInitAccel &&
+                             gInitAccelSupport.load(std::memory_order_relaxed) != 0 &&
+                             gActiveExecClients.load(std::memory_order_acquire) == 0 &&
+                             gExecStart.load(std::memory_order_acquire) == 0.0;
+  bool wantMultiCtx = gMultiCtxSupport.load(std::memory_order_relaxed) != 0;
+  Qnn_ContextHandle_t groupRoot = nullptr;
+  uint64_t groupSpill = 0;
+  bool creatingRoot = false;
+  if (wantMultiCtx) {
+    if (gMultiCtxGroup.rootAlive && gMultiCtxGroup.root != nullptr) {
+      if (graphSpillBytes <= gMultiCtxGroup.maxSpillFill) {
+        groupRoot = gMultiCtxGroup.root;
+        groupSpill = gMultiCtxGroup.maxSpillFill;
+        creatingRoot = false;
+      } else {
+        logf("graph %s: spill-fill %llu B exceeds active multi-context group limit %llu B -> loading standalone",
+             tag, (unsigned long long)graphSpillBytes, (unsigned long long)gMultiCtxGroup.maxSpillFill);
+        wantMultiCtx = false;
+      }
+    } else if (gMultiCtxGroup.memberCount == 0) {
+      groupRoot = nullptr;
+      groupSpill = max<uint64_t>(graphSpillBytes, gMultiCtxDefaultSpillBytes);
+      if (groupSpill == 0) groupSpill = 32ull * 1024ull * 1024ull;
+      creatingRoot = true;
+    } else {
+      // Previous group root was unloaded while secondary members remain; load standalone until group drains.
+      wantMultiCtx = false;
+    }
+  }
+
+  auto tryCreate = [&](bool useMulti, bool useInitAccel) -> Qnn_ErrorHandle_t {
+    QnnHtpContext_CustomConfig_t hc[2];
+    QnnContext_Config_t cc[2] = {QNN_CONTEXT_CONFIG_INIT, QNN_CONTEXT_CONFIG_INIT};
+    const QnnContext_Config_t* cfgs[3] = {nullptr, nullptr, nullptr};
+    int n = 0;
+    memset(hc, 0, sizeof hc);
+    if (useMulti) {
+      hc[n].option = QNN_HTP_CONTEXT_CONFIG_OPTION_REGISTER_MULTI_CONTEXTS;
+      hc[n].groupRegistration.firstGroupHandle = groupRoot;
+      hc[n].groupRegistration.maxSpillFillBuffer = groupSpill;
+      cc[n].option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
+      cc[n].customConfig = &hc[n];
+      cfgs[n] = &cc[n];
+      n++;
+    }
+    if (useInitAccel) {
+      hc[n].option = QNN_HTP_CONTEXT_CONFIG_OPTION_INIT_ACCELERATION;
+      hc[n].initAcceleration = true;
+      cc[n].option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
+      cc[n].customConfig = &hc[n];
+      cfgs[n] = &cc[n];
+      n++;
+    }
     *outCtx = nullptr;
-    usleep(150000);
-    e = Q.contextCreateFromBinary(BE, DV, nullptr, bin, sz, outCtx, nullptr);
+    return Q.contextCreateFromBinary(BE, DV, n > 0 ? cfgs : nullptr, bin, sz, outCtx, nullptr);
+  };
+
+  auto isUnsupportedErr = [](Qnn_ErrorHandle_t err) {
+    const uint64_t code = QNN_GET_ERROR_CODE(err);
+    return code == QNN_COMMON_ERROR_NOT_SUPPORTED || code == QNN_COMMON_ERROR_INVALID_ARGUMENT ||
+           code == 0x1388 || code == 0x1392 || code == 0x1770 || code == 0x32c9;
+  };
+
+  bool usedMulti = false, usedInitAccel = false, cfgTriedFailed = false;
+  Qnn_ErrorHandle_t e = QNN_SUCCESS;
+  if (wantMultiCtx || wantInitAccel) {
+    e = tryCreate(wantMultiCtx, wantInitAccel);
+    if (e == QNN_SUCCESS) {
+      usedMulti = wantMultiCtx;
+      usedInitAccel = wantInitAccel;
+    } else {
+      cfgTriedFailed = true;
+      if (wantMultiCtx && wantInitAccel) {
+        logf("graph %s: REGISTER_MULTI_CONTEXTS+INIT_ACCELERATION rejected rc 0x%lx -> retrying REGISTER_MULTI_CONTEXTS without INIT_ACCELERATION",
+             tag, (unsigned long)e);
+        Qnn_ErrorHandle_t e2 = tryCreate(true, false);
+        if (e2 == QNN_SUCCESS) {
+          if (isUnsupportedErr(e)) gInitAccelSupport.store(0, std::memory_order_relaxed);
+          usedMulti = true;
+          usedInitAccel = false;
+          e = QNN_SUCCESS;
+        } else {
+          if (isUnsupportedErr(e2)) gMultiCtxSupport.store(0, std::memory_order_relaxed);
+          logf("graph %s: REGISTER_MULTI_CONTEXTS rejected rc 0x%lx -> falling back to default context config%s",
+               tag, (unsigned long)e2, isUnsupportedErr(e2) ? " (disabling REGISTER_MULTI_CONTEXTS)" : "");
+          e = e2;
+        }
+      } else if (wantMultiCtx) {
+        if (isUnsupportedErr(e)) gMultiCtxSupport.store(0, std::memory_order_relaxed);
+        logf("graph %s: REGISTER_MULTI_CONTEXTS rejected rc 0x%lx -> falling back to default context config%s",
+             tag, (unsigned long)e, isUnsupportedErr(e) ? " (disabling REGISTER_MULTI_CONTEXTS)" : "");
+      } else if (wantInitAccel) {
+        if (isUnsupportedErr(e)) gInitAccelSupport.store(0, std::memory_order_relaxed);
+        logf("graph %s: INIT_ACCELERATION rejected rc 0x%lx -> falling back to default context config%s",
+             tag, (unsigned long)e, isUnsupportedErr(e) ? " (disabling INIT_ACCELERATION)" : "");
+      }
+    }
+  }
+  if (!usedMulti && !usedInitAccel) {
+    if (cfgTriedFailed && loadedCount() == 0) usleep(100000);
+    e = tryCreate(false, false);
+    if (QNN_GET_ERROR_CODE(e) == 0x36b1) {
+      logf("graph %s: contextCreateFromBinary transient rc 0x%lx -> retrying once after 150 ms", tag, (unsigned long)e);
+      usleep(150000);
+      e = tryCreate(false, false);
+    }
+  }
+  if (e == QNN_SUCCESS) {
+    if (usedMulti) {
+      if (creatingRoot) {
+        gMultiCtxGroup.root = *outCtx;
+        gMultiCtxGroup.maxSpillFill = groupSpill;
+        gMultiCtxGroup.memberCount = 1;
+        gMultiCtxGroup.rootAlive = true;
+        logf("graph %s: multi-context spill-fill group created (root=%p, max_spill=%llu B, graph_spill=%llu B%s)",
+             tag, *outCtx, (unsigned long long)groupSpill, (unsigned long long)graphSpillBytes,
+             usedInitAccel ? ", init_accel=1" : "");
+      } else {
+        gMultiCtxGroup.memberCount++;
+        logf("graph %s: multi-context spill-fill sharing active (joined root=%p, members=%d, shared_spill=%llu B, graph_spill=%llu B%s)",
+             tag, groupRoot, gMultiCtxGroup.memberCount, (unsigned long long)groupSpill,
+             (unsigned long long)graphSpillBytes, usedInitAccel ? ", init_accel=1" : "");
+      }
+      *outInGroup = true;
+      *outIsRoot = creatingRoot;
+    } else if (usedInitAccel) {
+      logf("graph %s: cold idle context loaded with INIT_ACCELERATION=1", tag);
+    }
   }
   return e;
 }
@@ -2766,6 +3091,14 @@ static string resolveQnnHtpLibPath() {
   }
   return "libQnnHtp.so";
 }
+static bool effectiveCompileSlc() {
+  if (const char* e = getenv("VELA_NPU_SLC_ALLOC"); e && *e) return atoi(e) != 0;
+  return effectiveHtpArch() >= 75;
+}
+static bool effectiveCompileQmem() {
+  if (const char* e = getenv("VELA_NPU_QMEM"); e && *e) return atoi(e) != 0;
+  return false;
+}
 static string expectedCacheTagStr(const Graph* g, bool low4) {
   const string libPath = resolveQnnHtpLibPath();
   struct stat lst{};
@@ -2774,10 +3107,15 @@ static string expectedCacheTagStr(const Graph* g, bool low4) {
     libSz = (uint64_t)lst.st_size;
     libMt = (uint64_t)lst.st_mtime;
   }
-  char buf[160];
-  snprintf(buf, sizeof buf, "vwp2=%016llx arch=%d vtcm=%d lib=%llu:%llu",
+  const bool slc = effectiveCompileSlc();
+  const bool qmem = effectiveCompileQmem();
+  char hvxBuf[16] = "";
+  if (optHvxThreads > 0) snprintf(hvxBuf, sizeof hvxBuf, " hvx=%d", optHvxThreads);
+  char buf[224];
+  snprintf(buf, sizeof buf, "vwp2=%016llx arch=%d vtcm=%d lib=%llu:%llu%s%s%s",
            (unsigned long long)g->wpackTag, effectiveHtpArch(), low4 ? 4 : 8,
-           (unsigned long long)libSz, (unsigned long long)libMt);
+           (unsigned long long)libSz, (unsigned long long)libMt,
+           slc ? " slc=1" : "", qmem ? " qmem=1" : "", hvxBuf);
   return buf;
 }
 static bool isCacheFresh(const Graph* g, const string& binPath, bool low4) {
@@ -2842,7 +3180,14 @@ static bool compileGraphIfNeeded(const Graph* g, const string& outBin, bool low4
       "--graph", g->wpackEntry.c_str(),
       "--out", outBin.c_str(),
       "--lib", libPath.c_str(),
+      "--slc-alloc", effectiveCompileSlc() ? "1" : "0",
+      "--qmem", effectiveCompileQmem() ? "1" : "0",
     };
+    char hvxArg[16] = "";
+    if (optHvxThreads > 0) {
+      snprintf(hvxArg, sizeof hvxArg, "%d", optHvxThreads);
+      args.push_back("--hvx-threads"); args.push_back(hvxArg);
+    }
     if (applyLow4) {
       args.push_back("--vtcm"); args.push_back("4");
       args.push_back("--patch-vtcm-mb"); args.push_back("8");
@@ -2892,13 +3237,41 @@ static bool compileGraphIfNeeded(const Graph* g, const string& outBin, bool low4
     return false;
   }
   if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || access(outBin.c_str(), R_OK) != 0) {
-    string lastLine;
-    size_t pos = tail.rfind('\n');
-    size_t prev = (pos == tail.size() - 1 && pos > 0) ? tail.rfind('\n', pos - 1) : pos;
-    lastLine = (prev == string::npos) ? tail : tail.substr(prev + 1);
-    while (!lastLine.empty() && (lastLine.back() == '\n' || lastLine.back() == '\r')) lastLine.pop_back();
+    string lastFail, lastWarnNote, lastNonCleanup, lastAny;
+    size_t pos = 0;
+    while (pos < tail.size()) {
+      size_t nl = tail.find('\n', pos);
+      string ln = (nl == string::npos) ? tail.substr(pos) : tail.substr(pos, nl - pos);
+      pos = (nl == string::npos) ? tail.size() : nl + 1;
+      while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n' || ln.back() == ' ' || ln.back() == '\t')) ln.pop_back();
+      size_t lead = 0;
+      while (lead < ln.size() && (ln[lead] == ' ' || ln[lead] == '\t')) lead++;
+      if (lead > 0) ln.erase(0, lead);
+      if (ln.empty()) continue;
+      lastAny = ln;
+      if (ln.rfind("FAIL:", 0) == 0) {
+        lastFail = ln;
+      } else if (ln.rfind("WARN:", 0) == 0 || ln.rfind("NOTE:", 0) == 0) {
+        lastWarnNote = ln;
+      }
+      if (ln.find("cleanup called during process exit") == string::npos) {
+        lastNonCleanup = ln;
+      }
+    }
+    string errLine;
+    if (!lastFail.empty()) {
+      if (!lastWarnNote.empty() && lastWarnNote.size() <= 160) {
+        errLine = lastWarnNote + " | " + lastFail;
+      } else {
+        errLine = lastFail;
+      }
+    } else if (!lastNonCleanup.empty()) {
+      errLine = lastNonCleanup;
+    } else {
+      errLine = lastAny;
+    }
     logf("FAIL graph @%s (%s): compiler exit=%d sig=%d (%s)", g->sock.c_str(), g->wpackEntry.c_str(),
-         WIFEXITED(st) ? WEXITSTATUS(st) : -1, WIFSIGNALED(st) ? WTERMSIG(st) : 0, lastLine.c_str());
+         WIFEXITED(st) ? WEXITSTATUS(st) : -1, WIFSIGNALED(st) ? WTERMSIG(st) : 0, errLine.c_str());
     return false;
   }
   const string tagStr = expectedCacheTagStr(g, low4);
@@ -2931,22 +3304,37 @@ static bool contextLoad(Result* r) {
   if (!isQnn) { if (r->p.stubLoadMs > 0) usleep(r->p.stubLoadMs * 1000); return true; }
   std::lock_guard<std::mutex> cl(gCtxLifeMu);
   std::unique_lock<std::mutex> ql(gQnnMu, std::defer_lock); if (!optLoadConc) ql.lock(); gLoadStart = now_ms(); wdWake(true);   // the hung-load clock starts with the call into the DSP
-  Qnn_ErrorHandle_t e = createCtxWithShareRes(r->p.bin.data(), r->p.bin.size(), &r->ctx, g->sock.c_str());
+  Qnn_ErrorHandle_t e = createCtxWithShareRes(r->p.bin.data(), r->p.bin.size(), r->p.spillFillBytes,
+                                              r->allowInitAccel, &r->ctx, &r->inMultiCtxGroup, &r->isMultiCtxRoot,
+                                              g->sock.c_str());
   if (e != QNN_SUCCESS) { logf("graph %s: contextCreateFromBinary rc 0x%lx", g->sock.c_str(), (unsigned long)e); gLoadStart = 0; r->ctx = nullptr; r->ctxFail = true; return false; }
   e = Q.graphRetrieve(r->ctx, r->p.name.c_str(), &r->gh);
-  if (e != QNN_SUCCESS) { logf("graph %s: graphRetrieve rc 0x%lx", g->sock.c_str(), (unsigned long)e); Q.contextFree(r->ctx, nullptr); r->ctx = nullptr; gLoadStart = 0; return false; }
+  if (e != QNN_SUCCESS) {
+    logf("graph %s: graphRetrieve rc 0x%lx", g->sock.c_str(), (unsigned long)e);
+    Q.contextFree(r->ctx, nullptr);
+    multiCtxOnFreeHandle(r->ctx, r->inMultiCtxGroup, r->isMultiCtxRoot);
+    r->ctx = nullptr; r->inMultiCtxGroup = false; r->isMultiCtxRoot = false; gLoadStart = 0; return false;
+  }
+  applyGraphHvxThreads(g, r->gh, r->p.name.c_str(), g->sock.c_str());
   for (int k = 1; r->p.ng > 1 && k < r->p.ng; k++) {   // ANF family: every phase graph of the context by name
     e = Q.graphRetrieve(r->ctx, r->p.names[k].c_str(), &r->gp[k]);
-    if (e != QNN_SUCCESS) { logf("graph %s: graphRetrieve %s rc 0x%lx", g->sock.c_str(), r->p.names[k].c_str(), (unsigned long)e); Q.contextFree(r->ctx, nullptr); r->ctx = nullptr; gLoadStart = 0; return false; } }
+    if (e != QNN_SUCCESS) {
+      logf("graph %s: graphRetrieve %s rc 0x%lx", g->sock.c_str(), r->p.names[k].c_str(), (unsigned long)e);
+      Q.contextFree(r->ctx, nullptr);
+      multiCtxOnFreeHandle(r->ctx, r->inMultiCtxGroup, r->isMultiCtxRoot);
+      r->ctx = nullptr; r->inMultiCtxGroup = false; r->isMultiCtxRoot = false; gLoadStart = 0; return false;
+    }
+    applyGraphHvxThreads(g, r->gp[k], r->p.names[k].c_str(), r->p.names[k].c_str());
+  }
   r->gp[0] = r->gh;
   gLoadStart = 0; return true; }
 static void loaderMain() {
   demoteToSchedOther();   // never run 100-650 ms graph loads at RT SCHED_FIFO priority
   for (;;) { Job j; { std::unique_lock<std::mutex> l(gJobMu); gJobCv.wait(l, [] { return gJobQuit || !gJobs.empty(); }); if (gJobQuit) return; j = gJobs.front(); gJobs.pop_front(); }
-    Result* r = new Result(); r->type = j.type; r->g = j.g; double t0 = now_ms();
+    Result* r = new Result(); r->type = j.type; r->g = j.g; r->allowInitAccel = j.allowInitAccel; double t0 = now_ms();
     if (j.type == J_INFO) { r->ok = parseGraph(j.g, r->p); if (isQnn) parsedFree(r->p); }
     else if (j.type == J_LOAD) { r->ok = contextLoad(r); if (!r->ok && isQnn) parsedFree(r->p); }
-    else { if (isQnn) { { std::lock_guard<std::mutex> cl(gCtxLifeMu); std::unique_lock<std::mutex> ql(gQnnMu, std::defer_lock); if (!optLoadConc) ql.lock(); gLoadStart = now_ms(); wdWake(true); Qnn_ErrorHandle_t e = Q.contextFree(j.g->CTX, nullptr); gLoadStart = 0; if (e != QNN_SUCCESS) logf("graph %s: contextFree rc 0x%lx", j.g->sock.c_str(), (unsigned long)e); }
+    else { if (isQnn) { { std::lock_guard<std::mutex> cl(gCtxLifeMu); std::unique_lock<std::mutex> ql(gQnnMu, std::defer_lock); if (!optLoadConc) ql.lock(); gLoadStart = now_ms(); wdWake(true); Qnn_ErrorHandle_t e = Q.contextFree(j.g->CTX, nullptr); gLoadStart = 0; multiCtxOnFreeHandle(j.g->CTX, j.g->inMultiCtxGroup, j.g->isMultiCtxRoot); j.g->inMultiCtxGroup = false; j.g->isMultiCtxRoot = false; if (e != QNN_SUCCESS) logf("graph %s: contextFree rc 0x%lx", j.g->sock.c_str(), (unsigned long)e); }
         if (j.g->sc) S.systemContextFree(j.g->sc); j.g->sc = nullptr; vector<uint8_t>().swap(j.g->bin); } r->ok = true; }
     r->ms = now_ms() - t0; { std::lock_guard<std::mutex> l(gJobMu); gResults.push_back(r); } uint64_t v = 1; if (write(gWakeFd, &v, 8) != 8) {} } }
 
@@ -3022,33 +3410,53 @@ static void diagWriteStatus(bool force) {
 }
 static void statusLine() { string st = "STATUS=serving " + to_string(graphs.size()) + " socket(s), alloc " + (isQnn ? gAllocName : string(stubAllocName())) + ", graphs: " + gSetTxt + ", loaded: " + loadedList(); sdNotify(st.c_str()); }
 static int loadedCount() { int n = 0; for (Graph* g : graphs) if (g->st == Graph::LOADED || g->st == Graph::LOADING) n++; return n; }
+static int readyLoadedCount() { int n = 0; for (Graph* g : graphs) if (g->st == Graph::LOADED) n++; return n; }
 static int optMaxGraphs = 0;   // 0 = off; the DSP session runs only about 52 graphs in total (measured), an ANF family counts its phase graphs
 static int loadedGraphs() { int n = 0; for (Graph* g : graphs) if (g->st == Graph::LOADED || g->st == Graph::LOADING) n += g->ng > 0 ? g->ng : 1; return n; }
-static Graph* lruIdle() { Graph* b = nullptr; for (Graph* g : graphs) if (g->st == Graph::LOADED && g->pins == 0 && !g->keep && (!b || g->lastUse < b->lastUse)) b = g; return b; }
+static Graph* lruIdle() {
+  Graph* b = nullptr;
+  for (Graph* g : graphs) {
+    if (g->st != Graph::LOADED || g->pins != 0 || g->keep) continue;
+    // Prefer evicting non-root idle contexts before evicting the multi-context group root.
+    if (!b || (b->isMultiCtxRoot && !g->isMultiCtxRoot) ||
+        (b->isMultiCtxRoot == g->isMultiCtxRoot && g->lastUse < b->lastUse)) {
+      b = g;
+    }
+  }
+  return b;
+}
+static bool canInitAccelForLoad(const Graph* g) {
+  if (gActiveExecClients.load(std::memory_order_acquire) != 0) return false;
+  for (Client* cl : clients) {
+    if (cl->g != g) return false;
+  }
+  return true;
+}
 static void startUnload(Graph* g, const char* why) { logf("graph %s: unloading (%s)", g->sock.c_str(), why); g->st = Graph::UNLOADING; post(J_UNLOAD, g); }
 static void startLoad(Graph* g) {
   while (loadedCount() + 1 > optMaxLoaded || (optMaxGraphs > 0 && loadedGraphs() + (g->infoReady && g->ng > 0 ? g->ng : 1) > optMaxGraphs)) { Graph* v = lruIdle(); if (!v) { logf("graph %s: every loaded graph has a client, going over --max-loaded %d", g->sock.c_str(), optMaxLoaded); break; } startUnload(v, "least recently used"); }
-  g->st = Graph::LOADING; post(J_LOAD, g); }
+  g->st = Graph::LOADING; post(J_LOAD, g, canInitAccelForLoad(g)); }
 static void trimLoaded() { while (loadedCount() > optMaxLoaded || (optMaxGraphs > 0 && loadedGraphs() > optMaxGraphs)) { Graph* v = lruIdle(); if (!v) break; startUnload(v, "least recently used"); } }
 static void graphWanted(Graph* g) {   // a client connected
   g->lastUse = now_ms();
   if (g->st == Graph::IDLE) startLoad(g);
   else if (g->st == Graph::UNLOADING) g->reload = true;
   else if (g->st == Graph::FAILED && now_ms() >= g->retryAt) startLoad(g); }
-static void infoApply(Graph* g, const Parsed& p) { g->ng = p.ng; g->nt = p.nt; memcpy(g->bytes, p.bytes, sizeof g->bytes); g->name = p.name; g->stubDelayUs = p.stubDelayUs; g->infoReady = true; }
-static void loadedApply(Graph* g, Result* r) { g->ng = r->p.ng; if (g->ng > 1) { for (int k = 0; k < 64; k++) g->GP[k] = r->gp[k]; memcpy(g->TP, r->p.TP, sizeof g->TP); logf("graph %s: ANF family of %d phase graphs in one context", g->sock.c_str(), g->ng); } infoApply(g, r->p); g->CTX = r->ctx; g->G = r->gh; g->sc = r->p.sc; r->p.sc = nullptr; g->bin.swap(r->p.bin); memcpy(g->T, r->p.T, sizeof g->T); g->st = Graph::LOADED; g->evictRetried = false; g->lastUse = now_ms(); }
+static void infoApply(Graph* g, const Parsed& p) { g->ng = p.ng; g->nt = p.nt; g->nIn = p.nIn; memcpy(g->bytes, p.bytes, sizeof g->bytes); memcpy(g->inBytes, p.inBytes, sizeof g->inBytes); memcpy(g->inRelOff, p.inRelOff, sizeof g->inRelOff); g->name = p.name; g->stubDelayUs = p.stubDelayUs; g->infoReady = true; }
+static void loadedApply(Graph* g, Result* r) { g->ng = r->p.ng; if (g->ng > 1) { for (int k = 0; k < 64; k++) g->GP[k] = r->gp[k]; memcpy(g->TP, r->p.TP, sizeof g->TP); logf("graph %s: ANF family of %d phase graphs in one context", g->sock.c_str(), g->ng); } infoApply(g, r->p); g->CTX = r->ctx; g->G = r->gh; g->inMultiCtxGroup = r->inMultiCtxGroup; g->isMultiCtxRoot = r->isMultiCtxRoot; g->sc = r->p.sc; r->p.sc = nullptr; g->bin.swap(r->p.bin); memcpy(g->T, r->p.T, sizeof g->T); memcpy(g->inT, r->p.inT, sizeof g->inT); g->st = Graph::LOADED; g->evictRetried = false; g->lastUse = now_ms(); }
 static void graphFailed(Graph* g) {
   g->st = Graph::FAILED; g->retryAt = now_ms() + optGraphRetryMs; g->evictRetried = false;
   vector<Client*> mine; for (Client* c : clients) if (c->g == g && c->ready) mine.push_back(c);   // these were told SETUP_OK; a client before ALLOC gets the error as its answer
   for (Client* c : mine) { sendErr(c, E_SYS, 0, "graph could not be loaded"); dropClient(c, "graph load failed"); clientsDone--; } }
 static void graphLoaded(Graph* g) {
   if (!gAllocReady) allocVkTest(g);
-  if (isQnn && !gVoted && !clients.empty()) {
+  if (isQnn && !gVoted && !gPowerVoteUnavailable && !clients.empty()) {
+    gPowerVoteDeferUntilGraphLoad = false;
     gPowerVoteRetryAfterMs = 0.0;
     powerVote(true, "graph loaded");
   }
   vector<Client*> mine; for (Client* c : clients) if (c->g == g && c->ready && !c->registered) mine.push_back(c);
-  for (Client* c : mine) { int st = registerTensors(c, c->setupFlags); if (st) { unreg(c); sendErr(c, st, 0, "register failed"); dropClient(c, "register failed"); clientsDone--; } else c->registered = true; } }
+  for (Client* c : mine) { int st = registerTensors(c, c->setupFlags); if (st) { unreg(c); sendErr(c, st, 0, "register failed"); dropClient(c, "register failed"); clientsDone--; } else { c->registered = true; syncActiveExecClients(); } } }
 static void resultsApply() {
   for (;;) { Result* r; { std::lock_guard<std::mutex> l(gJobMu); if (gResults.empty()) return; r = gResults.front(); gResults.pop_front(); } Graph* g = r->g;
     if (r->type == J_INFO) { if (r->ok) { if (!g->infoReady) infoApply(g, r->p); }
@@ -3056,8 +3464,8 @@ static void resultsApply() {
     else if (r->type == J_LOAD) {
       if (r->ok) { loadedApply(g, r); logf("graph %s (%s): context loaded %.1f ms; loaded now: %s", g->sock.c_str(), g->name.c_str(), r->ms, loadedList().c_str()); if (!gExiting) graphLoaded(g); statusLine(); diagFlushLog(true); diagWriteStatus(true); }
       else if (!gExiting) { bool freed = false; if (r->ctxFail && !g->evictRetried) while (Graph* v = lruIdle()) { startUnload(v, "a load failed, freeing memory"); freed = true; }   // idle graphs may hold the memory: free them, then try once more
-        if (freed) { g->evictRetried = true; post(J_LOAD, g); } else { logf("graph %s: load failed, next try after %d ms; the other graphs are not affected", g->sock.c_str(), optGraphRetryMs); graphFailed(g); diagFlushLog(true); diagWriteStatus(true); } } }
-    else { g->st = Graph::IDLE; g->CTX = nullptr; g->G = nullptr; logf("graph %s: unloaded %.1f ms; loaded now: %s", g->sock.c_str(), r->ms, loadedList().c_str()); statusLine(); diagFlushLog(true); diagWriteStatus(true);
+        if (freed) { g->evictRetried = true; post(J_LOAD, g, canInitAccelForLoad(g)); } else { logf("graph %s: load failed, next try after %d ms; the other graphs are not affected", g->sock.c_str(), optGraphRetryMs); graphFailed(g); diagFlushLog(true); diagWriteStatus(true); } } }
+    else { g->st = Graph::IDLE; g->CTX = nullptr; g->G = nullptr; g->inMultiCtxGroup = false; g->isMultiCtxRoot = false; logf("graph %s: unloaded %.1f ms; loaded now: %s", g->sock.c_str(), r->ms, loadedList().c_str()); statusLine(); diagFlushLog(true); diagWriteStatus(true);
       const bool again = g->reload || g->pins > 0; g->reload = false; if (again && !gExiting) startLoad(g); }
     delete r; } }
 
@@ -3094,25 +3502,108 @@ static int selfCheckRun(const string& path, uint64_t want, bool toleranceMode, u
     if (e != QNN_SUCCESS) { snprintf(b, sizeof b, "contextCreateFromBinary rc 0x%lx", (unsigned long)e); *why = b; ctx = nullptr; }
     else if ((e = Q.graphRetrieve(ctx, o.name.c_str(), &G)) != QNN_SUCCESS) { snprintf(b, sizeof b, "graphRetrieve rc 0x%lx", (unsigned long)e); *why = b; }
     else {
-      if (!gAllocReady) allocVkTestCtx(ctx, o.bytes[0], o.T[0], false);
-      vector<vector<uint8_t>> buf(o.nt); Qnn_Tensor_t T[FSR4NPU_MAXT];
-      for (uint32_t k = 0; k < o.nt; k++) { buf[k].assign(o.bytes[k], 0); T[k] = o.T[k]; T[k].v1.memType = QNN_TENSORMEMTYPE_RAW;
-        T[k].v1.clientBuf.data = buf[k].data(); T[k].v1.clientBuf.dataSize = (uint32_t)o.bytes[k]; }
-      for (uint64_t i = 0; i < o.bytes[0]; i++) buf[0][i] = (uint8_t)((i * 7u + (i >> 12)) % 59u);   // the input of fsr4npu-check
+      applyGraphHvxThreads(&g, G, o.name.c_str(), o.name.c_str());
+      if (!gAllocReady) allocVkTestCtx(ctx, o.inBytes[0] ? o.inBytes[0] : o.bytes[0], o.inT[0], false);
+      Qnn_Tensor_t inT[kMaxInTensors]{};
+      Qnn_Tensor_t outT[FSR4NPU_MAXT]{};
+      // For Qmem graphs (compiled with QNN_TENSORMEMTYPE_MEMHANDLE), prefer zero-copy rpcmem SHARED_BUFFER;
+      // fall back cleanly to RAW client buffers if rpcmem is unavailable or registration fails.
+      bool useQmemRpc = false;
+      void* scRpcBase = nullptr;
+      int scRpcFd = -1;
+      uint8_t* scRpcMap = nullptr;
+      uint64_t scRpcTot = 0;
+      uint64_t scOff[FSR4NPU_MAXT] = {};
+      Qnn_MemHandle_t scMhIn[kMaxInTensors] = {};
+      Qnn_MemHandle_t scMhOut[FSR4NPU_MAXT] = {};
+      if (o.inT[0].v1.memType == QNN_TENSORMEMTYPE_MEMHANDLE && haveRpcmem() && !gAllocVk) {
+        for (uint32_t k = 0; k < o.nt; k++) { scOff[k] = scRpcTot; scRpcTot += (o.bytes[k] + 4095ull) & ~4095ull; }
+        scRpcBase = (scRpcTot > 0 && scRpcTot <= (uint64_t)INT_MAX) ? rAlloc(25, 1, (int)scRpcTot) : nullptr;
+        scRpcFd = scRpcBase ? rToFd(scRpcBase) : -1;
+        if (scRpcFd >= 0) {
+          void* mm = mmap(nullptr, scRpcTot, PROT_READ | PROT_WRITE, MAP_SHARED, scRpcFd, 0);
+          if (mm != MAP_FAILED) {
+            scRpcMap = (uint8_t*)mm;
+            bool regOk = true;
+            for (uint32_t j = 0; j < o.nIn && regOk; j++) {
+              inT[j] = o.inT[j];
+              Qnn_MemDescriptor_t md = QNN_MEM_DESCRIPTOR_INIT; QnnMemHtp_Descriptor_t hd; memset(&hd, 0, sizeof hd);
+              md.memShape = {o.inT[j].v1.rank, o.inT[j].v1.dimensions, nullptr}; md.dataType = o.inT[j].v1.dataType;
+              hd.type = QNN_HTP_MEM_SHARED_BUFFER; hd.size = scRpcTot; hd.sharedBufferConfig.fd = scRpcFd; hd.sharedBufferConfig.offset = scOff[0] + o.inRelOff[j];
+              md.memType = QNN_MEM_TYPE_CUSTOM; md.customInfo = &hd;
+              if (Q.memRegister(ctx, &md, 1, &scMhIn[j]) != QNN_SUCCESS) { regOk = false; break; }
+              inT[j].v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE; inT[j].v1.memHandle = scMhIn[j];
+            }
+            for (uint32_t k = 1; k < o.nt && regOk; k++) {
+              outT[k - 1] = o.T[k];
+              Qnn_MemDescriptor_t md = QNN_MEM_DESCRIPTOR_INIT; QnnMemHtp_Descriptor_t hd; memset(&hd, 0, sizeof hd);
+              md.memShape = {o.T[k].v1.rank, o.T[k].v1.dimensions, nullptr}; md.dataType = o.T[k].v1.dataType;
+              hd.type = QNN_HTP_MEM_SHARED_BUFFER; hd.size = scRpcTot; hd.sharedBufferConfig.fd = scRpcFd; hd.sharedBufferConfig.offset = scOff[k];
+              md.memType = QNN_MEM_TYPE_CUSTOM; md.customInfo = &hd;
+              if (Q.memRegister(ctx, &md, 1, &scMhOut[k - 1]) != QNN_SUCCESS) { regOk = false; break; }
+              outT[k - 1].v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE; outT[k - 1].v1.memHandle = scMhOut[k - 1];
+            }
+            if (regOk) {
+              useQmemRpc = true;
+            } else {
+              for (uint32_t j = 0; j < o.nIn; j++) if (scMhIn[j]) { Q.memDeRegister(&scMhIn[j], 1); scMhIn[j] = nullptr; }
+              for (uint32_t k = 1; k < o.nt; k++) if (scMhOut[k - 1]) { Q.memDeRegister(&scMhOut[k - 1], 1); scMhOut[k - 1] = nullptr; }
+              munmap(scRpcMap, scRpcTot); scRpcMap = nullptr;
+            }
+          }
+        }
+        if (!useQmemRpc && scRpcBase) { rFree(scRpcBase); scRpcBase = nullptr; scRpcFd = -1; }
+      }
+      vector<vector<uint8_t>> buf;
+      if (!useQmemRpc) {
+        buf.resize(o.nt);
+        buf[0].assign(o.bytes[0], 0);
+        for (uint32_t j = 0; j < o.nIn; j++) {
+          inT[j] = o.inT[j]; inT[j].v1.memType = QNN_TENSORMEMTYPE_RAW;
+          inT[j].v1.clientBuf.data = buf[0].data() + o.inRelOff[j];
+          inT[j].v1.clientBuf.dataSize = (uint32_t)o.inBytes[j];
+        }
+        for (uint32_t k = 1; k < o.nt; k++) {
+          buf[k].assign(o.bytes[k], 0);
+          outT[k - 1] = o.T[k]; outT[k - 1].v1.memType = QNN_TENSORMEMTYPE_RAW;
+          outT[k - 1].v1.clientBuf.data = buf[k].data();
+          outT[k - 1].v1.clientBuf.dataSize = (uint32_t)o.bytes[k];
+        }
+      }
+      auto ptrOf = [&](uint32_t k) -> uint8_t* { return useQmemRpc ? (scRpcMap + scOff[k]) : buf[k].data(); };
+      if (useQmemRpc) {
+        dma_buf_sync s0{DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW}; ioctl(scRpcFd, DMA_BUF_IOCTL_SYNC, &s0);
+        memset(scRpcMap, 0, scRpcTot);
+      }
+      { uint8_t* in0 = ptrOf(0); for (uint64_t i = 0; i < o.bytes[0]; i++) in0[i] = (uint8_t)((i * 7u + (i >> 12)) % 59u); }   // the input of fsr4npu-check
+      if (useQmemRpc) {
+        civac4x((uintptr_t)scRpcMap, (uintptr_t)scRpcMap + scRpcTot); dsb_sy();
+        dma_buf_sync s1{DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW}; ioctl(scRpcFd, DMA_BUF_IOCTL_SYNC, &s1);
+      }
       vector<double> ex; res = 1;
       vector<vector<uint8_t>> ref;
       uint64_t totBytes = 0, anyDiff = 0, bigDiff = 0, sumDiff = 0; int maxDiff = 0;
       for (int r = 0; r < 3 && res == 1; r++) {
-        for (uint32_t k = 1; k < o.nt; k++) memset(buf[k].data(), 0xA5 ^ r, buf[k].size());   // a run that writes nothing cannot pass
+        if (useQmemRpc) { dma_buf_sync s0{DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW}; ioctl(scRpcFd, DMA_BUF_IOCTL_SYNC, &s0); }
+        for (uint32_t k = 1; k < o.nt; k++) memset(ptrOf(k), 0xA5 ^ r, o.bytes[k]);   // a run that writes nothing cannot pass
+        if (useQmemRpc) {
+          civac4x((uintptr_t)scRpcMap, (uintptr_t)scRpcMap + scRpcTot); dsb_sy();
+          dma_buf_sync s1{DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW}; ioctl(scRpcFd, DMA_BUF_IOCTL_SYNC, &s1);
+        }
         const double t0 = now_ms();
-        e = Q.graphExecute(G, &T[0], 1, &T[1], o.nt - 1, nullptr, nullptr);
+        e = Q.graphExecute(G, inT, o.nIn, outT, o.nt - 1, nullptr, nullptr);
         const double runMs = now_ms() - t0;
         ex.push_back(runMs);
         if (e != QNN_SUCCESS) { snprintf(b, sizeof b, "graphExecute rc 0x%lx", (unsigned long)e); *why = b; res = -2; break; }
         if (optExecTimeoutMs > 0 && runMs > optExecTimeoutMs) { snprintf(b, sizeof b, "graphExecute timeout (%.1f ms > %d ms)", runMs, optExecTimeoutMs); *why = b; res = -2; break; }
+        if (useQmemRpc) {
+          dma_buf_sync s0{DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ}; ioctl(scRpcFd, DMA_BUF_IOCTL_SYNC, &s0);
+          for (uint32_t k = 1; k < o.nt; k++) civac4x((uintptr_t)ptrOf(k), (uintptr_t)ptrOf(k) + o.bytes[k]);
+          dsb_sy();
+        }
         // Guard against dead / zeroed / constant / NaN output tensors on any run
         for (uint32_t k = 1; k < o.nt && res == 1; k++) {
-          const uint8_t* p = buf[k].data(); const size_t n = buf[k].size();
+          const uint8_t* p = ptrOf(k); const size_t n = (size_t)o.bytes[k];
           if (n == 0) continue;
           bool allSame = true; const uint8_t b0 = p[0];
           for (size_t i = 1; i < n; i++) if (p[i] != b0) { allSame = false; break; }
@@ -3130,24 +3621,33 @@ static int selfCheckRun(const string& path, uint64_t want, bool toleranceMode, u
             }
           }
         }
-        if (res != 1) break;
-        uint64_t hh = 1469598103934665603ULL; for (uint32_t k = 1; k < o.nt; k++) hh ^= fnv64(buf[k].data(), buf[k].size()) + k;   // as fsr4npu-check
-        if (want == 0) {
-          *got = hh;
-          if (r == 0) {
-            ref.resize(o.nt);
-            for (uint32_t k = 1; k < o.nt; k++) ref[k] = buf[k];
-          } else {
-            for (uint32_t k = 1; k < o.nt; k++) {
-              const uint8_t* a = ref[k].data(); const uint8_t* bv = buf[k].data(); const size_t n = buf[k].size();
-              totBytes += n;
-              for (size_t i = 0; i < n; i++) {
-                const int d = a[i] > bv[i] ? (int)(a[i] - bv[i]) : (int)(bv[i] - a[i]);
-                if (d > 0) { anyDiff++; sumDiff += (uint64_t)d; if (d > 8) bigDiff++; if (d > maxDiff) maxDiff = d; }
+        if (res == 1) {
+          uint64_t hh = 1469598103934665603ULL; for (uint32_t k = 1; k < o.nt; k++) hh ^= fnv64(ptrOf(k), (size_t)o.bytes[k]) + k;   // as fsr4npu-check
+          if (want == 0) {
+            *got = hh;
+            if (r == 0) {
+              ref.resize(o.nt);
+              for (uint32_t k = 1; k < o.nt; k++) ref[k].assign(ptrOf(k), ptrOf(k) + o.bytes[k]);
+            } else {
+              for (uint32_t k = 1; k < o.nt; k++) {
+                const uint8_t* a = ref[k].data(); const uint8_t* bv = ptrOf(k); const size_t n = (size_t)o.bytes[k];
+                totBytes += n;
+                for (size_t i = 0; i < n; i++) {
+                  const int d = a[i] > bv[i] ? (int)(a[i] - bv[i]) : (int)(bv[i] - a[i]);
+                  if (d > 0) { anyDiff++; sumDiff += (uint64_t)d; if (d > 8) bigDiff++; if (d > maxDiff) maxDiff = d; }
+                }
               }
             }
-          }
-        } else { *got = hh; if (hh != want) res = 0; } }
+          } else { *got = hh; if (hh != want) res = 0; }
+        }
+        if (useQmemRpc) { dma_buf_sync s1{DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ}; ioctl(scRpcFd, DMA_BUF_IOCTL_SYNC, &s1); }
+        if (res != 1) break; }
+      if (useQmemRpc) {
+        for (uint32_t j = 0; j < o.nIn; j++) if (scMhIn[j]) { Q.memDeRegister(&scMhIn[j], 1); scMhIn[j] = nullptr; }
+        for (uint32_t k = 1; k < o.nt; k++) if (scMhOut[k - 1]) { Q.memDeRegister(&scMhOut[k - 1], 1); scMhOut[k - 1] = nullptr; }
+        if (scRpcMap) { munmap(scRpcMap, scRpcTot); scRpcMap = nullptr; }
+        if (scRpcBase) { rFree(scRpcBase); scRpcBase = nullptr; }
+      }
       if (want == 0 && res == 1 && totBytes > 0) {
         const double meanDiff = (double)sumDiff / (double)totBytes;
         const double bigPct = 100.0 * (double)bigDiff / (double)totBytes;
@@ -3194,25 +3694,6 @@ static int graphSetChoose() {
   gFgOnlyMode = false;
   const int arch = effectiveHtpArch();
   const bool isV79Plus = (arch >= 79);
-  auto isExperimentalQ7790 = []() -> bool {
-    FILE* f = fopen("/sys/devices/soc0/soc_id", "r");
-    if (f) {
-      int sid = 0;
-      int ok = fscanf(f, "%d", &sid);
-      fclose(f);
-      if (ok == 1 && sid == 732) return true;
-    }
-    f = fopen("/proc/device-tree/compatible", "rb");
-    if (f) {
-      char buf[512]; size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f); buf[n] = 0;
-      for (size_t i = 0; i < n; ) {
-        const char* s = buf + i;
-        if (!strcmp(s, "qcom,eliza") || !strcmp(s, "retroidpocket,duo")) return true;
-        i += strlen(s) + 1;
-      }
-    }
-    return false;
-  };
   const bool useTolerance = (isV79Plus || isExperimentalQ7790()) && !forceStrict;
   auto tryFgOnlyFallback = [&]() -> bool {
     if (!fgOnlyMode) return false;
@@ -3382,13 +3863,14 @@ struct DaemonResources {
       gJobs.clear();
     }
     while (!clients.empty()) dropClient(clients.front(), "daemon exit");
-    if (inotifyFd >= 0) close(inotifyFd);
+    gCivacPool.stop();
+    if (inotifyFd >= 0) { close(inotifyFd); inotifyFd = -1; }
     for (Graph* g : graphs) if (g->ls >= 0) { close(g->ls); g->ls = -1; }
     if (gEpFd >= 0) { close(gEpFd); gEpFd = -1; }
     {
 #ifdef FSR4NPUD_AS_LIBRARY
       std::lock_guard<std::mutex> lock(gControlMu);
-#elif defined(__ANDROID__)
+#else
       gSignalWakeFd = -1;
 #endif
       if (gWakeFd >= 0) { close(gWakeFd); gWakeFd = -1; }
@@ -3399,22 +3881,31 @@ struct DaemonResources {
       alarm(4);
 #endif
       powerVote(false, "daemon exit");
-      if (gPerf && gPcidValid) { gPerf->destroyPowerConfigId(gPcid); gPcidValid = false; }
-      for (Graph* g : graphs) {
-        if (g->CTX) {
+      // Free non-root contexts before freeing the multi-context group root.
+      for (int pass = 0; pass < 2; ++pass) {
+        for (Graph* g : graphs) {
+          if (!g->CTX) continue;
+          if ((pass == 0) == g->isMultiCtxRoot) continue;
           gLoadStart = now_ms();
           wdWake(true);
           Q.contextFree(g->CTX, nullptr);
           gLoadStart = 0;
+          multiCtxOnFreeHandle(g->CTX, g->inMultiCtxGroup, g->isMultiCtxRoot);
           g->CTX = nullptr;
+          g->inMultiCtxGroup = false;
+          g->isMultiCtxRoot = false;
         }
+      }
+      gMultiCtxGroup = {};
+      for (Graph* g : graphs) {
         if (g->sc) { S.systemContextFree(g->sc); g->sc = nullptr; }
       }
-#ifdef FSR4NPUD_AS_LIBRARY
-      if (DV && Q.deviceFree) Q.deviceFree(DV);
-#endif
-      if (BE) Q.backendFree(BE);
-      if (rDeinit) rDeinit();
+      if (gPerf && gPcidValid) { gPerf->destroyPowerConfigId(gPcid); gPcidValid = false; }
+      gPerf = nullptr;
+      if (DV && Q.deviceFree) { Q.deviceFree(DV); DV = nullptr; }
+      if (BE && Q.backendFree) { Q.backendFree(BE); BE = nullptr; }
+      if (gQnnLog && Q.logFree) { Q.logFree(gQnnLog); gQnnLog = nullptr; }
+      if (rDeinit) { rDeinit(); rDeinit = nullptr; }
 #ifndef FSR4NPUD_AS_LIBRARY
       alarm(0);
 #endif
@@ -3427,17 +3918,17 @@ struct DaemonResources {
     if (VA.dev) {
       auto destroy = (PFN_vkDestroyDevice)VA.gipa(VA.inst, "vkDestroyDevice");
       if (destroy) destroy(VA.dev, nullptr);
+      VA.dev = 0;
     }
     if (VA.inst) {
       auto destroy = (PFN_vkDestroyInstance)VA.gipa(VA.inst, "vkDestroyInstance");
       if (destroy) destroy(VA.inst, nullptr);
+      VA.inst = 0;
     }
 #ifdef FSR4NPUD_AS_LIBRARY
     if (VA.so) dlclose(VA.so);
     VA = {};
-    gCivacPool.stop();
     if (haveCallerAffinity) (void)sched_setaffinity(0, sizeof callerAffinity, &callerAffinity);
-    if (gQnnLog && Q.logFree) Q.logFree(gQnnLog);
     if (gQnnHtpSo) dlclose(gQnnHtpSo);
     if (gQnnSystemSo) dlclose(gQnnSystemSo);
     if (gRpcSo) dlclose(gRpcSo);
@@ -3445,6 +3936,11 @@ struct DaemonResources {
     gQnnLog = nullptr;
     BE = DV = nullptr;
     gPerf = nullptr;
+    gRealSocId = 0;
+    gPowerVoteEverOk = false;
+    gPowerVoteUnavailable = false;
+    gPowerVoteDeferUntilGraphLoad = false;
+    gPower0x32cbRecreatedOnce = false;
     Q = {}; S = {};
     rAlloc = nullptr; rToFd = nullptr; rFree = nullptr; rDeinit = nullptr; rRegDma = nullptr;
 #endif
@@ -3478,6 +3974,7 @@ int main(int argc, char** argv) {
   if (const char* cd = getenv("FSR4NPUD_CACHE_DIR")) optCacheDir = cd;
   if (const char* cb = getenv("FSR4NPUD_COMPILER_BIN")) optCompilerBin = cb;
   if (const char* ct = getenv("FSR4NPUD_COMPILE_TIMEOUT_MS")) if (atoi(ct) > 0) optCompileTimeoutMs = atoi(ct);
+  if (const char* ht = getenv("FSR4NPUD_HVX_THREADS"); ht && *ht) { char* e = nullptr; long v = strtol(ht, &e, 10); if (*e || v < 0 || v > 8) { fprintf(stderr, "FSR4NPUD_HVX_THREADS must be 0..8\n"); return 2; } optHvxThreads = (int)v; }
   { const string ge = govEnv(); if (!ge.empty()) { fprintf(stderr, "%s\n", ge.c_str()); return 2; } }   // R4 governor
   if (const char* pc = getenv("FSR4NPUD_POWER_CORNER")) if (*pc && !powerCornerParse(pc)) { fprintf(stderr, "FSR4NPUD_POWER_CORNER must be max, turbo_l3, turbo_l2, turbo_plus, turbo, nom_plus, nom, svs_plus, svs, svs2 or dcvs\n"); return 2; }
   string optPowerPreset;
@@ -3499,6 +3996,7 @@ int main(int argc, char** argv) {
     else if (a == "--cache-dir") optCacheDir = nx();
     else if (a == "--compiler-bin") optCompilerBin = nx();
     else if (a == "--compile-timeout-ms") optCompileTimeoutMs = atoi(nx());
+    else if (a == "--hvx-threads") { const char* hv = nx(); if (!missing) { char* e = nullptr; long v = strtol(hv, &e, 10); if (!*hv || *e || v < 0 || v > 8) { fprintf(stderr, "--hvx-threads must be 0..8\n"); return 2; } optHvxThreads = (int)v; } }
     else if (a == "--power-corner") { if (const char* corner = nx(); !missing && !powerCornerParse(corner)) { fprintf(stderr, "--power-corner must be max, turbo_l3, turbo_l2, turbo_plus, turbo, nom_plus, nom, svs_plus, svs, svs2 or dcvs\n"); return 2; } }
     else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     if (missing) { fprintf(stderr, "missing value for %s\n", a.c_str()); return 2; }
@@ -3618,8 +4116,26 @@ int main(int argc, char** argv) {
     if (graphs.empty()) { fprintf(stderr, "--graphs is empty\n"); return 2; } }
   else { Graph* g = new Graph(); g->sock = optName; g->path = optCtx; g->key = "ctx"; g->keep = true; graphs.push_back(g); }
   const bool oneGraph = graphs[0]->keep;
+  auto finishExit = [&](int rc) -> int {
+    resources.shutdown();
+    for (Graph* g : graphs) delete g;
+    graphs.clear();
+    diagFlushLog(true);
+    diagWriteStatus(true);
+    fflush(stdout);
+    fflush(stderr);
+#ifndef FSR4NPUD_AS_LIBRARY
+    // After every QNN context/device/backend/logger/rpcmem handle, worker thread, and log has been
+    // explicitly torn down and flushed above, terminate directly via _exit() in standalone QNN mode
+    // so QNN HTP's internal C++ static destructors (__cxa_finalize) cannot race or SIGILL on exit.
+    if (isQnn && !(getenv("FSR4NPUD_EXIT_ATEXIT") && atoi(getenv("FSR4NPUD_EXIT_ATEXIT")) != 0)) {
+      _exit(rc);
+    }
+#endif
+    return rc;
+  };
   if (getenv("NOTIFY_SOCKET")) sdNotify(isQnn ? "STATUS=opening the QNN backend" : "STATUS=stub backend");
-  if (isQnn) { if (qnnOpen()) allocDecide(); else { logf("FAIL qnn init (is cdsprpcd.service or vela-npu-listener.service running?)"); diagSetLastErr("qnn init failed"); diagFlushLog(true); diagWriteStatus(true); sdNotify("STATUS=FAIL qnn init"); resources.shutdown(); return 3; } }
+  if (isQnn) { if (qnnOpen()) allocDecide(); else { logf("FAIL qnn init (is cdsprpcd.service or vela-npu-listener.service running?)"); diagSetLastErr("qnn init failed"); sdNotify("STATUS=FAIL qnn init"); return finishExit(3); } }
 #ifdef __ANDROID__
   if (!isQnn && optAlloc == "auto") {
     const int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
@@ -3689,9 +4205,13 @@ int main(int argc, char** argv) {
         g->wpackPath = info.wpackPath;
         g->wpackEntry = canon;
         g->wpackTag = info.cacheTag;
+        g->wpackHvx = info.defaultHvxThreads;
         g->ng = (int)info.numSubgraphs;
         g->nt = info.nt;
+        g->nIn = info.nIn;
         memcpy(g->bytes, info.bytes, sizeof g->bytes);
+        memcpy(g->inBytes, info.inBytes, sizeof g->inBytes);
+        memcpy(g->inRelOff, info.inRelOff, sizeof g->inRelOff);
         g->name = info.graphName;
         g->infoReady = true;
         g->path = cacheBinPath(g, false);
@@ -3703,8 +4223,8 @@ int main(int argc, char** argv) {
       logf("WARN wpack: no valid .wpack files found in %s", optWpackDir.c_str());
     }
   }
-  if (gStop) return 0;
-  if (!oneGraph) { const int gr = graphSetChoose(); if (gr) { logf("fsr4npud exit %d", gr); diagSetLastErr("self-check exit " + to_string(gr)); diagFlushLog(true); diagWriteStatus(true); return gr; } }   // package 16: before any socket is bound
+  if (gStop) return finishExit(0);
+  if (!oneGraph) { const int gr = graphSetChoose(); if (gr) { logf("fsr4npud exit %d", gr); diagSetLastErr("self-check exit " + to_string(gr)); return finishExit(gr); } }   // package 16: before any socket is bound
   {
 #ifdef FSR4NPUD_AS_LIBRARY
     std::lock_guard<std::mutex> lock(gControlMu);
@@ -3712,20 +4232,20 @@ int main(int argc, char** argv) {
 #endif
     gWakeFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   }
-  if (gWakeFd < 0) { logf("FAIL eventfd: %s", strerror(errno)); return 1; }
-#if defined(__ANDROID__) && !defined(FSR4NPUD_AS_LIBRARY)
+  if (gWakeFd < 0) { logf("FAIL eventfd: %s", strerror(errno)); return finishExit(1); }
+#ifndef FSR4NPUD_AS_LIBRARY
   gSignalWakeFd = gWakeFd;
 #endif
   if (oneGraph) {   // one graph: loaded before READY, a failure ends the process, as always
-    Graph* g = graphs[0]; Result r; r.g = g; double t0 = now_ms(); if (!contextLoad(&r)) { parsedFree(r.p); logf("FAIL qnn init (is cdsprpcd.service or vela-npu-listener.service running?)"); diagSetLastErr("oneGraph contextLoad failed"); diagFlushLog(true); diagWriteStatus(true); sdNotify("STATUS=FAIL qnn init"); return 3; }
+    Graph* g = graphs[0]; Result r; r.g = g; r.allowInitAccel = true; double t0 = now_ms(); if (!contextLoad(&r)) { parsedFree(r.p); logf("FAIL qnn init (is cdsprpcd.service or vela-npu-listener.service running?)"); diagSetLastErr("oneGraph contextLoad failed"); sdNotify("STATUS=FAIL qnn init"); return finishExit(3); }
     loadedApply(g, &r); logf("context loaded %.1f ms", now_ms() - t0); if (!gAllocReady) allocVkTest(g); }
   int bound = 0;
   for (Graph* g : graphs) { int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0); sockaddr_un a{}; a.sun_family = AF_UNIX;
-    if (g->sock.size() >= sizeof a.sun_path - 1) { logf("FAIL socket name too long: %s", g->sock.c_str()); if (ls >= 0) close(ls); return 2; } memcpy(a.sun_path + 1, g->sock.data(), g->sock.size());
+    if (g->sock.size() >= sizeof a.sun_path - 1) { logf("FAIL socket name too long: %s", g->sock.c_str()); if (ls >= 0) close(ls); return finishExit(2); } memcpy(a.sun_path + 1, g->sock.data(), g->sock.size());
     if (::bind(ls, (sockaddr*)&a, (socklen_t)(offsetof(sockaddr_un, sun_path) + 1 + g->sock.size())) < 0) { logf("%s bind @%s: %s (another fsr4npud running?)", oneGraph ? "FAIL" : "SKIP", g->sock.c_str(), strerror(errno)); close(ls); continue; }
     if (listen(ls, 8) < 0) { logf("FAIL listen @%s: %s", g->sock.c_str(), strerror(errno)); close(ls); continue; }
     g->ls = ls; bound++; }
-  if (!bound) { logf("FAIL no socket could be bound"); diagSetLastErr("no socket bound"); diagFlushLog(true); return 4; }
+  if (!bound) { logf("FAIL no socket could be bound"); diagSetLastErr("no socket bound"); return finishExit(4); }
   { string bs; if (oneGraph) for (uint32_t k = 0; k < graphs[0]->nt; k++) bs += (k ? "," : "") + to_string(graphs[0]->bytes[k]);
     logf("fsr4npud READY name=@%s sockets=%d backend=%s graph=%s tensors=%u bytes=%s max-loaded=%d alloc=%s diag=%s pid=%d uid=%u", graphs[0]->sock.c_str(), bound, optBackend.c_str(), oneGraph ? graphs[0]->name.c_str() : "on demand", graphs[0]->nt, bs.c_str(), optMaxLoaded, isQnn ? gAllocName.c_str() : stubAllocName(), optDiagDir.empty() ? "off" : optDiagDir.c_str(), (int)getpid(), (unsigned)getuid()); }
   sdNotify("READY=1"); statusLine();
@@ -3739,13 +4259,13 @@ int main(int argc, char** argv) {
   resources.loader = std::thread(loaderMain);
   if (!oneGraph) for (Graph* g : graphs) if (g->ls >= 0 && !g->infoReady) post(J_INFO, g);   // the sizes for HELLO and ALLOC, before the first client asks; a missing file shows in the log now
   gEpFd = epoll_create1(EPOLL_CLOEXEC);
-  if (gEpFd < 0) { logf("FAIL epoll_create1: %s", strerror(errno)); return 1; }
+  if (gEpFd < 0) { logf("FAIL epoll_create1: %s", strerror(errno)); return finishExit(1); }
   for (size_t gi = 0; gi < graphs.size(); gi++) if (graphs[gi]->ls >= 0) {
     epoll_event ev{}; ev.events = EPOLLIN; ev.data.u64 = epTag(EP_LISTEN, gi);
-    if (epoll_ctl(gEpFd, EPOLL_CTL_ADD, graphs[gi]->ls, &ev) < 0) { logf("FAIL epoll_ctl listen %s: %s", graphs[gi]->sock.c_str(), strerror(errno)); return 1; }
+    if (epoll_ctl(gEpFd, EPOLL_CTL_ADD, graphs[gi]->ls, &ev) < 0) { logf("FAIL epoll_ctl listen %s: %s", graphs[gi]->sock.c_str(), strerror(errno)); return finishExit(1); }
   }
   { epoll_event ev{}; ev.events = EPOLLIN; ev.data.u64 = epTag(EP_WAKE, 0);
-    if (epoll_ctl(gEpFd, EPOLL_CTL_ADD, gWakeFd, &ev) < 0) { logf("FAIL epoll_ctl wakefd: %s", strerror(errno)); return 1; } }
+    if (epoll_ctl(gEpFd, EPOLL_CTL_ADD, gWakeFd, &ev) < 0) { logf("FAIL epoll_ctl wakefd: %s", strerror(errno)); return finishExit(1); } }
   // Event-driven inotify on power_live and power_mode parent directories -> 0 Hz idle wakeups!
   int& gInotifyFd = resources.inotifyFd;
   bool inotifyOk = false;
@@ -3967,11 +4487,8 @@ int main(int argc, char** argv) {
   if (gStop) logf("stop signal");
 #endif
   sdNotify("STOPPING=1"); winFlush("daemon exit");
-  resources.shutdown();
   logf("fsr4npud exit %d", gExitCode);
-  diagFlushLog(true);
-  diagWriteStatus(true);
-  return gExitCode;
+  return finishExit(gExitCode);
 }
 
 #ifdef FSR4NPUD_AS_LIBRARY
@@ -3980,7 +4497,7 @@ static void resetRunState() {
   optDiagDir.clear(); optPowerModeFile.clear(); optPowerLive.clear();
   optName = FSR4NPU_DEFAULT_NAME; optBackend = "stub"; optCtx.clear();
   optStubBytes = 8294400;
-  optStubNout = 1; optStubDelayUs = optStubLoadMs = optExitAfter = optMaxSec = optQnnLog = 0;
+  optStubNout = 1; optStubDelayUs = optStubLoadMs = optExitAfter = optMaxSec = optQnnLog = optHvxThreads = 0;
   optMaxClients = 4; allowUid.clear(); allowGid.clear();
   optGraphs.clear(); optGraphDir.clear(); optSocketPrefix = "fsr4npud_";
   optMaxLoaded = 3; optMaxGraphs = 0; optGraphIdleMs = 120000;
@@ -4003,14 +4520,16 @@ static void resetRunState() {
   gPowerModeName = "auto"; gSoftN = 0; std::fill_n(gSoftT, 3, -1e18);
   gExecId = gExecTimedOutId = 0; gExecSeq = 0; gExecStart = gLoadStart = 0.0;
   gExecSock = gExecDone = -1; gHasClients = 0; gWdActive = false; gWdQuit = false;
-  isQnn = false; optLoadConc = true; gHtpArch = 0; gShareResSupport = 1;
+  isQnn = false; optLoadConc = true; gHtpArch = 0;
+  gMultiCtxGroup = {}; gMultiCtxSupport = 1; gInitAccelSupport = 1; gActiveExecClients = 0;
+  gMultiCtxDefaultSpillBytes = 32ull * 1024ull * 1024ull;
   gHmxV2Auto = gHmxV2ProbedOk = gExtrasProbed = false;
   gOptRpcLatOk = gOptAdaptPollOk = gOptAdaptNeedsRpcPoll = gOptHmxTmoOk = true;
   gLastRpcLat = gLastAdaptPoll = gLastHmxTmo = UINT32_MAX;
   gLiveNext = 0; gLiveHad = gLiveAbsentLogged = gModeHad = false;
   gLiveSig = {}; gModeSig = {};
   clientSeq = clientsDone = 0; gExiting = gJobQuit = false;
-  gDelayUs = dtHash = gStInv = gCivacThreads = -1; gPhaseBad = gSelfCheckRuns = 0;
+  gDelayUs = dtHash = gStInv = gCivacThreads = -1; gCivacMinBytes = -1; gPhaseBad = gSelfCheckRuns = 0;
   optGraphSet = optSelfCheck = "auto"; gSetTxt = "released (no self-check)"; gFgOnlyMode = false;
 }
 

@@ -94,6 +94,11 @@ layout(set = 0, binding = 13, std430) readonly buffer BhMetaWarp {
 layout(set = 0, binding = 14, std430) readonly buffer WarpTileList {
     uint tiles[];
 } uWarpTiles;
+#elif defined(WARP_GFFE_HIST) && WARP_GFFE_HIST
+layout(set = 0, binding = 14) uniform mediump sampler2D uImgPrev2; // Frame I_{t-2} (3-frame GFFE history ring)
+layout(set = 0, binding = 15) uniform sampler2D uFlowPrev;         // Previous flow F_{t-2 <-> t-1}
+layout(set = 0, binding = 16) uniform sampler2D uDepthCur;         // Optional Depth D_t (when pc.flags & 1048576)
+layout(set = 0, binding = 17) uniform sampler2D uDepthPrev;        // Optional Depth D_{t-1}
 #endif
 
 layout(push_constant) uniform PC {
@@ -484,7 +489,7 @@ void main() {
                 }
                 outRgb = clamp(mix(f16vec3(unpackUnorm4x8(i0p).rgb), f16vec3(unpackUnorm4x8(i1p).rgb), t), f16vec3(0.0), f16vec3(1.0));
                 bool canStatRet = false;
-                if (hasGameMv && (!gm0HudSync || isExtrap || legacyHud || gl_NumSubgroups == 1u)) canStatRet = true;
+                if (hasGameMv && (!gm0HudSync || isExtrap || legacyHud || gl_NumSubgroups == 1u) && !(isBlindHud && wgHasHud)) canStatRet = true;
                 if (isRife) {
                     if (!hudOn && !isBlindHud && gl_NumSubgroups == 1u) canStatRet = true;
                 }
@@ -1704,6 +1709,165 @@ void main() {
 #endif
         }
 
+#if defined(WARP_GFFE_HIST) && WARP_GFFE_HIST
+        // Vela Breakthrough 2: GFFE (SIGGRAPH Asia 2024) Multi-Frame History Lookup for 0 ms Zero-Lag Extrapolation!
+        // Timestamps: I_{t-2} (uImgPrev2) @ T=-1.0, uFlowPrev @ T=-0.5, I_{t-1} (uImg0) @ T=0.0,
+        //             uFlowTex @ T=+0.5, I_t (uImg1) @ T=+1.0, target output @ T=pc.t (e.g. 1.5).
+        // When forward extrapolation hits a disocclusion hole (flow/temporal mismatch, divergence, OOB, or depth jump),
+        // select surrounding background motion vBg and walk back through I_t -> I_{t-1} -> I_{t-2} with occlusion rejection.
+        if (isExtrap && !isStatOut) {
+            float dtEx = max(pc.t - 1.0, 0.05);
+            vec2 vCur = fl1 - fl0; // velocity I_{t-1} -> I_t in normalized UV (since fl0=-t*v, fl1=(1-t)*v)
+            vec2 vCurPx = vCur * texSize;
+            vec2 vH = subgroupQuadSwapHorizontal(vCurPx);
+            vec2 vV = subgroupQuadSwapVertical(vCurPx);
+            float sxG = ((qLane & 1u) == 0u) ? 1.0 : -1.0;
+            float syG = ((qLane & 2u) == 0u) ? 1.0 : -1.0;
+            float divEx = ((vH.x - vCurPx.x) * sxG + (vV.y - vCurPx.y) * syG);
+            float shearEx = max(length(vH - vCurPx), length(vV - vCurPx));
+
+            vec2 uvT = uv - dtEx * vCur;
+            bool oobT = (uvT.x < 0.0 || uvT.x > 1.0 || uvT.y < 0.0 || uvT.y > 1.0);
+            // Sample uFlowTex at exact T=+0.5 position: uvMid = uv - (pc.t - 0.5) * vCur
+            vec2 uvMid = uv - (pc.t - 0.5) * vCur;
+            vec4 flAtMid = textureLod(uFlowTex, clamp(uvMid, vec2(0.0), vec2(1.0)), 0.0);
+            vec2 vAtMidPx = (flAtMid.zw - flAtMid.xy) * texSize;
+            float fbMisPx = length(vAtMidPx - vCurPx);
+
+            // Photometric check against I_{t-2} catches multi-frame occlusions where I_t and I_{t-1} were both occluded!
+            vec2 p2Cur = uv - (pc.t + 1.0) * vCur;
+            float16_t histDiff2 = float16_t(0.0);
+            if (p2Cur.x >= 0.0 && p2Cur.x <= 1.0 && p2Cur.y >= 0.0 && p2Cur.y <= 1.0) {
+                f16vec3 cPrev2Cur = f16vec3(textureLod(uImgPrev2, p2Cur, 0.0).rgb);
+                histDiff2 = max3h(abs(outRgb - cPrev2Cur));
+            }
+
+            bool hasDepGffe = (pc.flags & 1048576) != 0;
+            float depJump = 0.0;
+            if (hasDepGffe && !oobT) {
+                float dT = textureLod(uDepthCur, clamp(uvT, vec2(0.0), vec2(1.0)), 0.0).r;
+                float dP = textureLod(uDepthPrev, clamp(uvT - vCur, vec2(0.0), vec2(1.0)), 0.0).r;
+                depJump = abs(dT - dP) / max(max(dT, dP), 1e-4);
+            }
+
+            // Hole confidence: strictly zero on valid foreground/background (consistent T=0.5 flow + low warpDiff)
+            float16_t divHole   = smoothsteph(float16_t(2.2), float16_t(7.0), float16_t(divEx));
+            float16_t shearHole = smoothsteph(float16_t(4.0), float16_t(11.0), float16_t(shearEx));
+            float16_t fbHole    = smoothsteph(float16_t(3.5), float16_t(10.0), float16_t(fbMisPx));
+            float16_t depHole   = hasDepGffe ? smoothsteph(float16_t(0.08), float16_t(0.25), float16_t(depJump)) : float16_t(0.0);
+            float16_t photoGate = smoothsteph(float16_t(0.025), float16_t(0.095), max(max(warpDiff, staticDiff), histDiff2));
+            float16_t holeConf  = oobT ? float16_t(1.0) : max(max(divHole, depHole), max(shearHole, fbHole) * photoGate);
+            if (!oobT && fbMisPx < 3.0 && warpDiff < float16_t(0.035) && depJump < 0.06) {
+                holeConf = float16_t(0.0);
+            }
+
+            if (subgroupAny(holeConf > float16_t(0.06))) {
+                if (holeConf > float16_t(0.06)) {
+                    // 1) Candidate background motion selection: sample 8-point two-ring neighborhood for slower/consistent bg flow
+                    vec2 vBg = vCur;
+                    float bestBgScore = length(vCurPx) + 2.0;
+                    const vec2 kDirs[4] = vec2[4](vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0));
+                    [[dont_unroll]] for (int ri = 0; ri < 2; ri++) {
+                        float rad = (ri == 0) ? 7.0 : 18.0;
+                        for (int di = 0; di < 4; di++) {
+                            vec2 nUv = clamp(uv + kDirs[di] * invSize * rad, vec2(0.0), vec2(1.0));
+                            vec4 flN = textureLod(uFlowTex, nUv, 0.0);
+                            vec2 vN = flN.zw - flN.xy;
+                            float spdN = length(vN * texSize);
+                            vec4 flPN = textureLod(uFlowPrev, nUv, 0.0);
+                            vec2 vPN = flPN.zw - flPN.xy;
+                            float tempPen = length((vN - vPN) * texSize) * 0.35;
+                            float sc = spdN + tempPen;
+                            if (sc < bestBgScore) {
+                                bestBgScore = sc;
+                                vBg = vN;
+                            }
+                        }
+                    }
+                    vec2 vBgPx = vBg * texSize;
+                    float bgThr = max(3.5, 0.22 * length(vBgPx) + 2.5);
+
+                    // 2) Walk backward through k=0 (I_t @ T=1), k=1 (I_{t-1} @ T=0), k=2 (I_{t-2} @ T=-1) with timestamp-exact occlusion rejection
+                    bool foundHist = false;
+                    f16vec3 histCol = outRgb;
+                    float16_t histConf = float16_t(0.0);
+
+                    // Step k=0: I_t (uImg1 @ T=1.0) at p0 = uv - dtEx * vBg
+                    vec2 p0 = uv - dtEx * vBg;
+                    bool in0 = (p0.x >= 0.0 && p0.x <= 1.0 && p0.y >= 0.0 && p0.y <= 1.0);
+                    if (in0) {
+                        vec2 p0Mid = clamp(p0 - 0.5 * vBg, vec2(0.0), vec2(1.0));
+                        vec4 f0a = textureLod(uFlowTex, p0Mid, 0.0);
+                        vec4 f0b = textureLod(uFlowTex, p0, 0.0);
+                        float err0 = max(length((f0a.zw - f0a.xy) * texSize - vBgPx),
+                                         length((f0b.zw - f0b.xy) * texSize - vBgPx));
+                        if (err0 < bgThr) {
+                            histCol = f16vec3(textureLod(uImg1, p0, 0.0).rgb);
+                            histConf = float16_t(1.0) - smoothsteph(float16_t(bgThr * 0.5), float16_t(bgThr), float16_t(err0));
+                            foundHist = (histConf > float16_t(0.55));
+                        }
+                    }
+
+                    // Step k=1: I_{t-1} (uImg0 @ T=0.0) at p1 = p0 - vBg
+                    vec2 p1 = p0 - vBg;
+                    bool in1 = (p1.x >= 0.0 && p1.x <= 1.0 && p1.y >= 0.0 && p1.y <= 1.0);
+                    vec2 vPrevAt1 = vBg;
+                    vec2 p2Base = p1 - vBg;
+                    bool in2Base = (p2Base.x >= 0.0 && p2Base.x <= 1.0 && p2Base.y >= 0.0 && p2Base.y <= 1.0);
+                    if (!foundHist && in1) {
+                        vec4 f1Prev = textureLod(uFlowPrev, clamp(p1 - 0.5 * vBg, vec2(0.0), vec2(1.0)), 0.0);
+                        vPrevAt1 = f1Prev.zw - f1Prev.xy;
+                        float err1Prev = length(vPrevAt1 * texSize - vBgPx);
+                        vec4 f1Cur = textureLod(uFlowTex, clamp(p1 + 0.5 * vBg, vec2(0.0), vec2(1.0)), 0.0);
+                        float err1Cur = length((f1Cur.zw - f1Cur.xy) * texSize - vBgPx);
+                        f16vec3 c1h = f16vec3(textureLod(uImg0, p1, 0.0).rgb);
+                        bool confirmByPrev2 = false;
+                        if (in2Base && err1Prev < bgThr * 1.25) {
+                            f16vec3 c2Chk = f16vec3(textureLod(uImgPrev2, p2Base, 0.0).rgb);
+                            confirmByPrev2 = (max3h(abs(c1h - c2Chk)) < float16_t(0.065));
+                        }
+                        bool depOk1 = true;
+                        if (hasDepGffe && in0) {
+                            float d0 = textureLod(uDepthCur, p0, 0.0).r;
+                            float d1 = textureLod(uDepthPrev, p1, 0.0).r;
+                            if (abs(d1 - d0) / max(max(d0, d1), 1e-4) > 0.35 && err1Prev > bgThr * 0.6) depOk1 = false;
+                        }
+                        if (depOk1 && err1Prev < bgThr * 1.25 && (err1Cur < bgThr * 1.25 || confirmByPrev2)) {
+                            float errUse = confirmByPrev2 ? err1Prev : max(err1Prev, err1Cur);
+                            float16_t cf1 = (float16_t(1.0) - smoothsteph(float16_t(bgThr * 0.55), float16_t(bgThr * 1.25), float16_t(errUse))) * float16_t(0.96);
+                            if (cf1 > histConf) {
+                                histCol = c1h;
+                                histConf = cf1;
+                                foundHist = (cf1 > float16_t(0.50));
+                            }
+                        }
+                    }
+
+                    // Step k=2: I_{t-2} (uImgPrev2 @ T=-1.0) via chained backward flow p2 = p1 - step2 (wide disocclusions!)
+                    if (!foundHist) {
+                        vec2 step2 = (length(vPrevAt1 * texSize) < length(vBgPx) * 1.5 + 4.0) ? vPrevAt1 : vBg;
+                        vec2 p2 = p1 - step2;
+                        if (p2.x >= 0.0 && p2.x <= 1.0 && p2.y >= 0.0 && p2.y <= 1.0) {
+                            vec4 f2 = textureLod(uFlowPrev, clamp(p2 + 0.5 * step2, vec2(0.0), vec2(1.0)), 0.0);
+                            float err2 = length((f2.zw - f2.xy) * texSize - vBgPx);
+                            if (err2 < bgThr * 1.50) {
+                                f16vec3 c2h = f16vec3(textureLod(uImgPrev2, p2, 0.0).rgb);
+                                float16_t cf2 = (float16_t(1.0) - smoothsteph(float16_t(bgThr * 0.65), float16_t(bgThr * 1.50), float16_t(err2))) * float16_t(0.95);
+                                if (cf2 > histConf) {
+                                    histCol = c2h;
+                                    histConf = cf2;
+                                }
+                            }
+                        }
+                    }
+
+                    if (histConf > float16_t(0.05)) {
+                        outRgb = mix(outRgb, histCol, holeConf * histConf);
+                    }
+                }
+            }
+        }
+#endif
         bool didHudDil = false;
 #if !defined(WARP_CLEAN_TILE) || !WARP_CLEAN_TILE
         if (hudOn && wgHasHud && allowHudDil && !isExtrap && !legacyHud) {

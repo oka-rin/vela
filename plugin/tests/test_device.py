@@ -76,14 +76,14 @@ v79 = os.path.join(tmp, "v79")
 p = device.policy(d, (v79,))
 assert p["npu"] and p["fsr4fast"] and p["npu_graphs"] == "v73" and p["note"] is None and p["unavailable"] == [], p
 p_duo = device.policy(dd, (v79,))
-assert p_duo["npu"] and p_duo["fsr4"] and p_duo["fsr4fast"] and p_duo["npu_graphs"] == "v73" and not p_duo.get("anf"), p_duo
+assert p_duo["npu"] and p_duo["fsr4"] and p_duo["fsr4fast"] and p_duo["npu_graphs"] == "v73" and p_duo.get("anf") is True and p_duo.get("anf_check") is False, p_duo
 p8 = device.policy(d8, (v79,))
 assert not p8["npu"] and not p8["fsr4fast"] and p8["npu_graphs"] is None and "v79" in p8["note"], p8
 os.makedirs(v79)
 assert not device.policy(d8, (v79,))["npu"]  # an empty folder is no graph set
 write(os.path.join(v79, "nf4_k1h.bin"), b"graph")
 p8g = device.policy(d8, (os.path.join(tmp, "nope"), v79))
-assert p8g["npu"] and p8g["fsr4fast"] and p8g["npu_graphs"] == "v79" and p8g["graph_dir"] == v79, p8g
+assert p8g["npu"] and p8g["fsr4fast"] and p8g["npu_graphs"] == "v79" and p8g["graph_dir"] == v79 and p8g.get("anf") is True and p8g.get("anf_check") is False, p8g
 v81 = os.path.join(tmp, "v81")
 p88_2 = device.policy(d88, (v79,))  # 2-arg caller stays isolated from host V81_DIRS
 assert p88_2["npu"] and p88_2["fsr4fast"] and p88_2["npu_graphs"] == "v73" and "graph_dir" not in p88_2 and p88_2["note"] is None and p88_2["unavailable"] == [], p88_2
@@ -93,7 +93,7 @@ os.makedirs(v81)
 assert device.policy(d88, (v79,), (v81,))["npu_graphs"] == "v73"
 write(os.path.join(v81, "nf4_k1h.bin"), b"graph")
 p88g = device.policy(d88, (v79,), (os.path.join(tmp, "nope"), v81))
-assert p88g["npu"] and p88g["fsr4fast"] and p88g["npu_graphs"] == "v81" and p88g["graph_dir"] == v81 and not p88g.get("anf"), p88g
+assert p88g["npu"] and p88g["fsr4fast"] and p88g["npu_graphs"] == "v81" and p88g["graph_dir"] == v81 and p88g.get("anf") is True and p88g.get("anf_check") is False, p88g
 assert not device.policy(d, (v79,))["unavailable"]  # SM8550 ignores the v79 folder
 pt = device.policy(dt, (v79,))  # SM8650 = SM8550: v73 graphs, FSR 4 Fast, no note
 assert pt["npu"] and pt["fsr4"] and pt["fsr4fast"] and pt["npu_graphs"] == "v73" and pt["note"] is None and pt["unavailable"] == [], pt

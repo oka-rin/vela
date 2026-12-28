@@ -1,5 +1,12 @@
 #!/bin/sh
-# Builds the Vela NPU system part, package 47: the systemd system extension vela-npu-sysext-47.raw.
+# Builds the Vela NPU system part, package 49: the systemd system extension vela-npu-sysext-49.raw.
+# Changes vs package 48:
+#   - fsr4npud: fix SIGTERM sig=4 (SIGILL) teardown crash (strict reverse QNN/FastRPC teardown with deviceFree/logFree/CivacPool stop + standalone _exit after explicit cleanup/flush); add multi-input tensor support (nIn 1..4) for super-graphs; add FSR4NPUD_HVX_THREADS / --hvx-threads runtime control + automatic v73 HVX=2 determinism via QnnGraph_setConfig.
+#   - VWP2 packs (68 canonical models): added qsr_m3x_360_d2s3 (QuickSRNetMedium 3x), qsr_l3x_360_d2s3 (QuickSRNetLarge 3x 0-spill s9), fastsal_a_256x144 (FastSal-A saliency), rife422_lite_320x192_gs16, rife422_lite_512x288_gs16 (v79/v81), anvil_s_544_noadd (ANVIL-S NoAdd), and fused_c4x32_rife415_540 (2-input + 3-output SR+FG super-graph).
+# Changes vs package 47:
+#   - Retroid Pocket Duo / Dragonwing Q-7790 (#27): vela-npu-compile adds RAII QNN cleanup + offline HTP prepare fallback (explicit SOC / null device) + sysfs/DT arch fallback and exact hex+dec error reporting.
+#   - fsr4npud: preserve compiler FAIL:/WARN:/NOTE: lines instead of QNN destructor cleanup noise, prevent 0x32cb power config recreate spam on Q-7790 / unsupported platforms, and cover soc_id 733/757 alongside 732.
+#   - install-vela-npu.sh: check ArmadaOS /usr/share/hexagon-dsp/conf.d/armada.yaml before reading raw dsp partition.
 # Changes vs package 46:
 #   - Retroid Pocket Duo / Dragonwing Q-7790 (soc_id=732/733/757, qcom,eliza, retroidpocket,duo): spoof SM8550 (soc_id=519, HTP v73) because QAIRT 2.47 libQnnHtp.so rejects 733 with 0xfa0.
 # Changes vs package 45:
@@ -16,7 +23,7 @@
 # Reproducible: fixed SOURCE_DATE_EPOCH, all-root, no xattrs, 1 thread (two builds give the same sha256).
 set -e
 umask 022
-VER=47
+VER=49
 EPOCH=1761955200   # 2025-11-01 00:00 UTC
 SYSLIB=/usr/lib64/vela-npu
 dnf -y -q install squashfs-tools patchelf binutils >/dev/null 2>&1 || true
@@ -59,8 +66,8 @@ install -m 0755 $NB/vela-npu-compile.stripped $L/vela-npu-compile
 install -m 0755 $NB/fsr4npu-check $L/fsr4npu-check
 ln -s ../lib64/vela-npu/fsr4npu-check $T/usr/bin/fsr4npu-check
 GRAPH_LIST="nf4_k1h nf4_k1h_360 nf4_k1h_450 nf4up_k1h nf4up_k1h_450 nf4up_k1h_360 nf4_exact nf4_k1h_452 nf4up_k1h_452 nf4_k1h_405 nf4up_k1h_405 nf4_k1h_400 nf4up_k1h_400 nf4_k1h_324 nf4up_k1h_324 nf4_k1h_270 nf4up_k1h_270 nf4_k1h_720_1440p"
-SR_LIST="cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_m2x_900_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny8x32_m2x_900_d2s2 cunny4x32_m2x_600_d2s2 cunny8x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny8x32_m15x_800_d2s3 cunny4x32_m2x_720_d2s2 cunny8x32_m2x_720_d2s2 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 cunny8x32_m15x_960_1712_d2s3 cunny_m133x_1080_d2s2 cunny8x32_m133x_1080_d2s2 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m2x_540_qat qsr_m2x_360_qat qsr_m15x_720 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast"
-FG_LIST="mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 rife425_lite_288x160_pyr_gs16_b34 rife415_lite_320x192_pyr_gs16_b23 rife415_lite_288x160_pyr_gs16_b23 rife415_lite_256x160_pyr_gs16_b23 rife415_lite_224x128_pyr_gs16_b23 rife415_lite_448x256_pyr_gs16_b23 rife415_lite_576x320_pyr_gs16_b23"
+SR_LIST="cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_m2x_900_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny8x32_m2x_900_d2s2 cunny4x32_m2x_600_d2s2 cunny8x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny8x32_m15x_800_d2s3 cunny4x32_m2x_720_d2s2 cunny8x32_m2x_720_d2s2 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 cunny8x32_m15x_960_1712_d2s3 cunny_m133x_1080_d2s2 cunny8x32_m133x_1080_d2s2 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m2x_540_qat qsr_m2x_360_qat qsr_m15x_720 qsr_m15x_720_v2 qsr_m3x_360_d2s3 qsr_l3x_360_d2s3 sesr_m11_540_d2s2_fast fastsal_a_256x144"
+FG_LIST="mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 rife425_lite_288x160_pyr_gs16_b34 rife415_lite_320x192_pyr_gs16_b23 rife415_lite_288x160_pyr_gs16_b23 rife415_lite_256x160_pyr_gs16_b23 rife415_lite_224x128_pyr_gs16_b23 rife415_lite_448x256_pyr_gs16_b23 rife415_lite_576x320_pyr_gs16_b23 rife422_lite_320x192_gs16 rife422_lite_512x288_gs16 anvil_s_544_noadd fused_c4x32_rife415_540"
 for wp in fsr4.wpack sr.wpack fg.wpack anf.wpack; do
   install -m 0644 "$WPACKS/$wp" "$L/packs/$wp"
 done
@@ -86,10 +93,10 @@ SM8850_DESC="SM8850 (HTP v81 on-device compile cache)"
 cat > $D/README.txt <<R
 Vela NPU system part, package $VER (public image).
 Ours: fsr4npud, vela-npu-compile, fsr4npu-check (the NPU daemon, on-device compiler, and checker),
-universal VWP2 packs (packs/*.wpack) for all 61 canonical models:
+universal VWP2 packs (packs/*.wpack) for all 68 canonical models:
   - 18 One-View FSR 4.1.1 models (incl. 1440p nf4_k1h_720_1440p),
-  - 28 Universal Any-Game NPU Upscaler models (CuNNy-4x24/4x32/8x32-NVL LGPL-3.0 https://github.com/funnyplanter/CuNNy; QuickSRNet & SESR QAT INT8 BSD-3-Clause Qualcomm),
-  - 10 canonical ML Frame Generation models + 4 compatibility aliases (Practical-RIFE v4.15-lite 224/256/288/320/448/576 & v4.25-lite W8A8; mlfi_* W8A8 MIT FidelityFX SDK v2.4.0),
+  - 31 Universal Any-Game NPU Upscaler & Saliency models (CuNNy-4x24/4x32/8x32-NVL LGPL-3.0 https://github.com/funnyplanter/CuNNy; QuickSRNet Medium/Large 2x/3x & SESR QAT INT8 BSD-3-Clause Qualcomm; FastSal-A Apache-2.0 https://github.com/feiyanhu/FastSal),
+  - 14 canonical ML Frame Generation & Fused SR+FG models + 4 compatibility aliases (Practical-RIFE v4.15-lite 224/256/288/320/448/576, v4.22-lite 320/512 & v4.25-lite W8A8 MIT; ANVIL-S NoAdd MIT https://github.com/NihilDigit/anvil; fused CuNNy-4x32 + RIFE 4.15-lite LGPL-3.0/MIT; mlfi_* W8A8 MIT FidelityFX SDK v2.4.0),
   - 5 Adreno Neural Fusion (Qualcomm) 32-phase families (anf*s32).
 Compiled on-device into /var/cache/vela-npu/ for HTP v73, low4 (4 MB VTCM), v79 (Snapdragon 8 Elite SM8750), and v81 (Snapdragon 8 Elite Gen 5 SM8850).
 quic/fastrpc (BSD-3-Clause, fastrpc-BSD-3-Clause.txt): cdsprpcd, libcdsprpc, libcdsp_default_listener, built from source.

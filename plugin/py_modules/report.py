@@ -56,6 +56,14 @@ GPU_RX = re.compile(r"drm|msm|adreno|kgsl|gmu|\bgpu|hangcheck|gamescope|smmu|iom
                     r"out of memory|oom-kill|segfault|systemd-coredump", re.I)
 HANG_RX = re.compile(r"hangcheck|gpu lockup|gpu hang|offending task", re.I)
 FAULT_RX = re.compile(r"\*\*\* gpu fault|adreno_fault_handler|arm-smmu.*fault", re.I)
+# Boot-time SoC/peripheral SMMU faults (e.g. Qualcomm Apps SMMU 15000000.iommu during early device probe)
+# are unrelated to Adreno gameplay GPU faults (3da0000.iommu / adreno_fault_handler / *** gpu fault).
+_NON_GPU_SMMU_RX = re.compile(r"\b15000000\.iommu\b", re.I)
+
+
+def is_gpu_fault_line(line):
+    """True for GPU/Adreno fault lines; excludes boot-time non-GPU 15000000.iommu SMMU faults."""
+    return bool(FAULT_RX.search(line)) and not bool(_NON_GPU_SMMU_RX.search(line))
 GAMESCOPE_RX = re.compile(r"gamescope|VELA_FSR4FG|VELA_NPUSR|VELA_NPUFG|fsr4npud", re.I)
 # a file name the bundle never carries, whatever asks for it (the bundle only takes the files below anyway)
 DENY_RX = re.compile(r"(^|[/\\])\.env|token|secret|password|credential|cookie|\.(png|jpe?g|bmp|webp|dds|sav)$|"
@@ -467,7 +475,7 @@ def assess(log_text, summary=None, kernel=None, npu_layer=None, intercept=False,
         "log_span_s": dur,
         "short_run": clean is False and run_s is not None and run_s < SHORT_RUN_S,
         "gpu_hang": sum(1 for line in kernel if HANG_RX.search(line)) or 0,
-        "gpu_faults": sum(1 for line in kernel if FAULT_RX.search(line)) or 0,
+        "gpu_faults": sum(1 for line in kernel if is_gpu_fault_line(line)) or 0,
         "fsr4_fallback": bool(s.get("fsr4_fallback")),
         "sgsr2_instead": s.get("sgsr2_instead") or None,
         "fsr3_fallback": bool(s.get("fsr3_fallback")),
@@ -1270,6 +1278,9 @@ class Reporter:
                 errors.append(not_this_run)
                 path, run_text, label = None, None, "none (no log of this run)"
                 start, end = int(rec["at"] - WINDOW_BEFORE), int((rec.get("end") or self.now()) + WINDOW_AFTER)
+        elif rec and path is None:
+            end_ts = self.now() if running else (rec.get("end") or self.now())
+            start, end = int(rec["at"] - WINDOW_BEFORE), int(end_ts + WINDOW_AFTER)
         kit_lines = self.kit_launch_lines(appid, (rec["at"] - 30) if rec else start, end)
         vela_run = rec.get("vela") if rec else None
         if kit_lines:

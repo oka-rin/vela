@@ -1,0 +1,275 @@
+#version 450
+// Vela Breakthrough 1: VK_QCOM_image_processing Hardware Block-Match Motion Estimator (Adreno 740/750/830)
+// 4-level coarse-to-fine hardware textureBlockMatchSADQCOM bidirectional search (+/-208 px full-res range):
+//   - levelMode 0 (L3 1/16, 120x68):  hierarchical step-4 -> step-2 -> step-1 (+/-11 L3 px = +/-176 full-res px!)
+//   - levelMode 1 (L2/L1 1/8, 1/4):   upsampled coarse + 4-neighbor + zero-MV seed -> step-2 + step-1 refine (+/-24 full-res px)
+//   - levelMode 2 (L0 fine + resolve): reads L0 (1/2 res, 960x540) at 2x stride on 480x270 (or 320x180) output grid,
+//                                      sub-pixel parabolic fit (+/-8 full-res px -> +/-208 px total!),
+//                                      forward-backward occlusion consistency + analytical 5-way weights & confidence!
+// Output contract:
+//   - uOutFlow (RGBA16F):
+//       levels 0/1: (d01.x, d01.y, d10.x, d10.y) in normalized UV units (F_{0->1} and F_{1->0})
+//       level 2:    (fl0.x, fl0.y, fl1.x, fl1.y) midpoint t=0.5 offsets in normalized UV (matches warp_mlfi & bridge_gamemv!)
+//   - uOutVal (RG8_UNORM):
+//       level 2, flags bit0==0 (Mode A qcom_bm -> splatOccImg):  (occStrength, pick0)
+//       level 2, flags bit0==1 (Mode B qcom_hybrid -> gameVal):  (ok0, ok1) in [0,1]
+//   - uOutWeights (RGBA8_UNORM):
+//       level 2: analytical 5-way blend weights (w_i0, w_i1, w_ml0, w_ml1) for Mode A direct warp + BlindHUD + HDR + 2x/3x/4x!
+#extension GL_QCOM_image_processing : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uLuma0;        // QCOM BM sampler (unnormalizedCoordinates=TRUE)
+layout(set = 0, binding = 1) uniform sampler2D uLuma1;        // QCOM BM sampler (unnormalizedCoordinates=TRUE)
+layout(set = 0, binding = 2) uniform sampler2D uPrevFlow;     // Coarser level RGBA16F (linear normalized sampler)
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D uOutFlow;
+layout(set = 0, binding = 4, rg8)     writeonly uniform image2D uOutVal;
+layout(set = 0, binding = 5, rgba8)   writeonly uniform image2D uOutWeights;
+
+layout(push_constant) uniform PC {
+    int outW;      // output grid width  (L3:120, L2:240, L1:480, L0-out:480 or 320)
+    int outH;      // output grid height (L3:68,  L2:135, L1:270, L0-out:270 or 180)
+    int texW;      // sampled luma level width  (L3:120, L2:240, L1:480, L0:960)
+    int texH;      // sampled luma level height (L3:68,  L2:135, L1:270, L0:540)
+    int levelMode; // 0: coarse L3, 1: mid L2/L1, 2: fine L0 + midpoint/val/weights resolve
+    int blockSz;   // hardware SAD block size (e.g. 8)
+    int flags;     // bit0: hybridMode (val=(ok0,ok1) vs splatOcc=(occ,pick0))
+    int pad;
+} pc;
+
+uvec2 clampBlkOrigin(ivec2 center, int halfBlk, ivec2 maxOrigin) {
+    return uvec2(clamp(center - ivec2(halfBlk), ivec2(0), maxOrigin));
+}
+
+float evalSad01(uvec2 p0, ivec2 c1, int halfBlk, ivec2 maxOrigin, uvec2 blk) {
+    uvec2 p1 = clampBlkOrigin(c1, halfBlk, maxOrigin);
+    return textureBlockMatchSADQCOM(uLuma0, p0, uLuma1, p1, blk).r;
+}
+
+float evalSad10(uvec2 p1, ivec2 c0, int halfBlk, ivec2 maxOrigin, uvec2 blk) {
+    uvec2 p0 = clampBlkOrigin(c0, halfBlk, maxOrigin);
+    return textureBlockMatchSADQCOM(uLuma1, p1, uLuma0, p0, blk).r;
+}
+
+// Parabolic 1D sub-pixel refinement from (-1, 0, +1) SAD triplet (clamped to [-0.5, 0.5])
+float subpixOffset(float sM, float sC, float sP) {
+    float denom = 2.0 * (sM + sP - 2.0 * sC);
+    if (denom <= 1e-4) return 0.0;
+    return clamp((sM - sP) / denom, -0.5, 0.5);
+}
+
+// Refine one direction (dir01=true: I0->I1, dir01=false: I1->I0) around integer seed
+void refineOneDir(bool dir01, ivec2 baseC, uvec2 baseOrigin, ivec2 seed, int halfBlk,
+                  ivec2 maxOrigin, uvec2 blk, int doStep2, bool doSubpix,
+                  out vec2 outDispPx, out float outBestSad) {
+    ivec2 best = seed;
+    float bestS = dir01
+        ? evalSad01(baseOrigin, baseC + best, halfBlk, maxOrigin, blk)
+        : evalSad10(baseOrigin, baseC + best, halfBlk, maxOrigin, blk);
+
+    // Zero-MV preference bias (prevents texture noise from drifting static HUD / flat walls)
+    if (best != ivec2(0)) {
+        float sZero = dir01
+            ? evalSad01(baseOrigin, baseC, halfBlk, maxOrigin, blk)
+            : evalSad10(baseOrigin, baseC, halfBlk, maxOrigin, blk);
+        if (sZero <= bestS * 1.03 + 0.04) {
+            best = ivec2(0);
+            bestS = sZero;
+        }
+    }
+
+    if (doStep2 != 0) {
+        ivec2 cur = best;
+        const ivec2 kCross2[4] = ivec2[4](ivec2(-2, 0), ivec2(2, 0), ivec2(0, -2), ivec2(0, 2));
+        for (int i = 0; i < 4; i++) {
+            ivec2 cand = cur + kCross2[i];
+            float s = dir01
+                ? evalSad01(baseOrigin, baseC + cand, halfBlk, maxOrigin, blk)
+                : evalSad10(baseOrigin, baseC + cand, halfBlk, maxOrigin, blk);
+            if (s < bestS) { bestS = s; best = cand; }
+        }
+    }
+
+    // 1-px cross + diagonal refine with cached 4-neighbor SADs for free parabolic sub-pixel fit!
+    ivec2 cur1 = best;
+    float sL = dir01 ? evalSad01(baseOrigin, baseC + cur1 + ivec2(-1,  0), halfBlk, maxOrigin, blk)
+                     : evalSad10(baseOrigin, baseC + cur1 + ivec2(-1,  0), halfBlk, maxOrigin, blk);
+    float sR = dir01 ? evalSad01(baseOrigin, baseC + cur1 + ivec2( 1,  0), halfBlk, maxOrigin, blk)
+                     : evalSad10(baseOrigin, baseC + cur1 + ivec2( 1,  0), halfBlk, maxOrigin, blk);
+    float sU = dir01 ? evalSad01(baseOrigin, baseC + cur1 + ivec2( 0, -1), halfBlk, maxOrigin, blk)
+                     : evalSad10(baseOrigin, baseC + cur1 + ivec2( 0, -1), halfBlk, maxOrigin, blk);
+    float sD = dir01 ? evalSad01(baseOrigin, baseC + cur1 + ivec2( 0,  1), halfBlk, maxOrigin, blk)
+                     : evalSad10(baseOrigin, baseC + cur1 + ivec2( 0,  1), halfBlk, maxOrigin, blk);
+    float sC = bestS;
+    bool moved = false;
+    if (sL < bestS) { bestS = sL; best = cur1 + ivec2(-1,  0); moved = true; }
+    if (sR < bestS) { bestS = sR; best = cur1 + ivec2( 1,  0); moved = true; }
+    if (sU < bestS) { bestS = sU; best = cur1 + ivec2( 0, -1); moved = true; }
+    if (sD < bestS) { bestS = sD; best = cur1 + ivec2( 0,  1); moved = true; }
+
+    vec2 sub = vec2(0.0);
+    if (doSubpix) {
+        if (moved) {
+            sC = bestS;
+            sL = dir01 ? evalSad01(baseOrigin, baseC + best + ivec2(-1,  0), halfBlk, maxOrigin, blk)
+                       : evalSad10(baseOrigin, baseC + best + ivec2(-1,  0), halfBlk, maxOrigin, blk);
+            sR = dir01 ? evalSad01(baseOrigin, baseC + best + ivec2( 1,  0), halfBlk, maxOrigin, blk)
+                       : evalSad10(baseOrigin, baseC + best + ivec2( 1,  0), halfBlk, maxOrigin, blk);
+            sU = dir01 ? evalSad01(baseOrigin, baseC + best + ivec2( 0, -1), halfBlk, maxOrigin, blk)
+                       : evalSad10(baseOrigin, baseC + best + ivec2( 0, -1), halfBlk, maxOrigin, blk);
+            sD = dir01 ? evalSad01(baseOrigin, baseC + best + ivec2( 0,  1), halfBlk, maxOrigin, blk)
+                       : evalSad10(baseOrigin, baseC + best + ivec2( 0,  1), halfBlk, maxOrigin, blk);
+        }
+        sub = vec2(subpixOffset(sL, sC, sR), subpixOffset(sU, sC, sD));
+    }
+    outDispPx = vec2(best) + sub;
+    outBestSad = bestS;
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= pc.outW || gid.y >= pc.outH) return;
+
+    uvec2 blk = uvec2(uint(max(pc.blockSz, 4)));
+    int halfBlk = pc.blockSz >> 1;
+    ivec2 maxOrigin = max(ivec2(pc.texW - pc.blockSz, pc.texH - pc.blockSz), ivec2(0));
+    vec2 texSz = vec2(float(pc.texW), float(pc.texH));
+    vec2 invTex = 1.0 / max(texSz, vec2(1.0));
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(pc.outW), float(pc.outH));
+    ivec2 baseC = clamp(ivec2(floor(uv * texSz)), ivec2(0), ivec2(pc.texW - 1, pc.texH - 1));
+    uvec2 baseOrigin = clampBlkOrigin(baseC, halfBlk, maxOrigin);
+    float invBlkArea = 1.0 / float(max(pc.blockSz * pc.blockSz, 1));
+
+    if (pc.levelMode == 0) {
+        // Level 3 (1/16 res, 120x68): Coarse 3-stage hierarchical search (+/-11 L3 px = +/-176 full-res px!)
+        // Stage 1: step-4 grid in [-8..+8] x [-8..+8] (plus +/-12 on X for ultra-fast camera whip pans)
+        ivec2 best01 = ivec2(0), best10 = ivec2(0);
+        float minS01 = evalSad01(baseOrigin, baseC, halfBlk, maxOrigin, blk);
+        float minS10 = evalSad10(baseOrigin, baseC, halfBlk, maxOrigin, blk);
+
+        for (int dy = -8; dy <= 8; dy += 4) {
+            for (int dx = -8; dx <= 8; dx += 4) {
+                if (dx == 0 && dy == 0) continue;
+                ivec2 d = ivec2(dx, dy);
+                float s01 = evalSad01(baseOrigin, baseC + d, halfBlk, maxOrigin, blk);
+                if (s01 + 0.03 < minS01) { minS01 = s01; best01 = d; }
+                float s10 = evalSad10(baseOrigin, baseC + d, halfBlk, maxOrigin, blk);
+                if (s10 + 0.03 < minS10) { minS10 = s10; best10 = d; }
+            }
+        }
+        // Horizontal whip-pan extension (+/-12 L3 px -> +/-192 px at L3 alone!)
+        for (int sgn = -1; sgn <= 1; sgn += 2) {
+            ivec2 d = ivec2(sgn * 12, 0);
+            float s01 = evalSad01(baseOrigin, baseC + d, halfBlk, maxOrigin, blk);
+            if (s01 + 0.05 < minS01) { minS01 = s01; best01 = d; }
+            float s10 = evalSad10(baseOrigin, baseC + d, halfBlk, maxOrigin, blk);
+            if (s10 + 0.05 < minS10) { minS10 = s10; best10 = d; }
+        }
+        // Stage 2 (step-2 3x3) + Stage 3 (step-1 cross) via refineOneDir
+        vec2 d01Px, d10Px;
+        float sad01, sad10;
+        refineOneDir(true,  baseC, baseOrigin, best01, halfBlk, maxOrigin, blk, 1, false, d01Px, sad01);
+        refineOneDir(false, baseC, baseOrigin, best10, halfBlk, maxOrigin, blk, 1, false, d10Px, sad10);
+
+        imageStore(uOutFlow, gid, vec4(d01Px * invTex, d10Px * invTex));
+        return;
+    }
+
+    // Level 2, Level 1, or Level 0 fine resolve: seed from coarser level + 4 spatial neighbors
+    vec2 duv = vec2(1.0 / float(max(pc.outW, 1)), 1.0 / float(max(pc.outH, 1))) * 2.0;
+    vec4 cC = textureLod(uPrevFlow, uv, 0.0);
+    vec4 cL = textureLod(uPrevFlow, clamp(uv - vec2(duv.x, 0.0), vec2(0.0), vec2(1.0)), 0.0);
+    vec4 cR = textureLod(uPrevFlow, clamp(uv + vec2(duv.x, 0.0), vec2(0.0), vec2(1.0)), 0.0);
+    vec4 cU = textureLod(uPrevFlow, clamp(uv - vec2(0.0, duv.y), vec2(0.0), vec2(1.0)), 0.0);
+    vec4 cD = textureLod(uPrevFlow, clamp(uv + vec2(0.0, duv.y), vec2(0.0), vec2(1.0)), 0.0);
+
+    vec4 cands[5] = vec4[5](cC, cL, cR, cU, cD);
+    ivec2 seed01 = ivec2(round(cC.xy * texSz));
+    ivec2 seed10 = ivec2(round(cC.zw * texSz));
+    float best01S = evalSad01(baseOrigin, baseC + seed01, halfBlk, maxOrigin, blk);
+    float best10S = evalSad10(baseOrigin, baseC + seed10, halfBlk, maxOrigin, blk);
+    for (int i = 1; i < 5; i++) {
+        ivec2 s0 = ivec2(round(cands[i].xy * texSz));
+        if (s0 != seed01) {
+            float sc0 = evalSad01(baseOrigin, baseC + s0, halfBlk, maxOrigin, blk);
+            if (sc0 + 0.02 < best01S) { best01S = sc0; seed01 = s0; }
+        }
+        ivec2 s1 = ivec2(round(cands[i].zw * texSz));
+        if (s1 != seed10) {
+            float sc1 = evalSad10(baseOrigin, baseC + s1, halfBlk, maxOrigin, blk);
+            if (sc1 + 0.02 < best10S) { best10S = sc1; seed10 = s1; }
+        }
+    }
+
+    if (pc.levelMode == 1) {
+        vec2 d01Px, d10Px;
+        float sad01, sad10;
+        refineOneDir(true,  baseC, baseOrigin, seed01, halfBlk, maxOrigin, blk, 1, false, d01Px, sad01);
+        refineOneDir(false, baseC, baseOrigin, seed10, halfBlk, maxOrigin, blk, 1, false, d10Px, sad10);
+        imageStore(uOutFlow, gid, vec4(d01Px * invTex, d10Px * invTex));
+        return;
+    }
+
+    // levelMode == 2: Final L0 fine refine (sub-pixel parabolic) -> midpoint flow + occlusion + weights!
+    vec2 d01Px, d10Px;
+    float sad01, sad10;
+    refineOneDir(true,  baseC, baseOrigin, seed01, halfBlk, maxOrigin, blk, 1, true, d01Px, sad01);
+    refineOneDir(false, baseC, baseOrigin, seed10, halfBlk, maxOrigin, blk, 1, true, d10Px, sad10);
+
+    vec2 d01Uv = clamp(d01Px * invTex, vec2(-0.35), vec2(0.35));
+    vec2 d10Uv = clamp(d10Px * invTex, vec2(-0.35), vec2(0.35));
+
+    // Normalized per-pixel mean absolute luma error in [0, 1]
+    float mae01 = sad01 * invBlkArea;
+    float mae10 = sad10 * invBlkArea;
+
+    // Forward-backward consistency at midpoint (in L0 pixel units, where 1 px = 2 full-res px)
+    // For consistent motion: d01 ≈ -d10 -> d01 + d10 ≈ 0!
+    vec2 fbErrPx = d01Px + d10Px;
+    float fbDist = length(fbErrPx);
+
+    // Confidence per direction: high when SAD is low AND FB consistent (or winning unilateral disocclusion)
+    float cSad01 = 1.0 - smoothstep(0.035, 0.16, mae01);
+    float cSad10 = 1.0 - smoothstep(0.035, 0.16, mae10);
+    float fbAgree = 1.0 - smoothstep(2.0, 7.5, fbDist);
+
+    // Midpoint symmetric velocity v (I0 -> I1):
+    // When FB agrees, average (d01 - d10) * 0.5; when disoccluded, trust the lower-SAD direction!
+    vec2 vAvg = 0.5 * (d01Uv - d10Uv);
+    bool prefer01 = (mae01 <= mae10);
+    vec2 vBest = prefer01 ? d01Uv : (-d10Uv);
+    float disocc = (1.0 - fbAgree) * smoothstep(0.015, 0.08, abs(mae01 - mae10));
+    vec2 vFinal = mix(vAvg, vBest, disocc);
+
+    // Soft deadzone for micro-jitter on static tiles (< 0.15 L0 px = 0.30 full-res px)
+    float vPxLen = length(vFinal * texSz);
+    if (vPxLen < 0.15) vFinal = vec2(0.0);
+
+    // Midpoint t=0.5 offsets: uv0 = uv + fl0, uv1 = uv + fl1 -> fl0 = -0.5*v, fl1 = +0.5*v
+    vec2 fl0 = -0.5 * vFinal;
+    vec2 fl1 =  0.5 * vFinal;
+    imageStore(uOutFlow, gid, vec4(fl0, fl1));
+
+    // Validity & occlusion encoding
+    float ok0 = clamp(mix(cSad01, prefer01 ? cSad01 : (cSad01 * 0.25), disocc), 0.0, 1.0);
+    float ok1 = clamp(mix(cSad10, prefer01 ? (cSad10 * 0.25) : cSad10, disocc), 0.0, 1.0);
+    float pick0 = clamp(0.5 + (mae10 - mae01) * 6.0, 0.0, 1.0);
+    float occStrength = clamp(max(disocc, (1.0 - fbAgree) * 0.75), 0.0, 1.0);
+
+    if ((pc.flags & 1) != 0) {
+        // Mode B (qcom_hybrid -> bridge_gamemv -> mlfi_s3): uOutVal = (ok0, ok1)
+        imageStore(uOutVal, gid, vec4(ok0, ok1, 0.0, 1.0));
+    } else {
+        // Mode A (qcom_bm -> direct warp_mlfi with useSplatOcc=true): uOutVal = (occStrength, pick0)
+        imageStore(uOutVal, gid, vec4(occStrength, pick0, 0.0, 1.0));
+    }
+
+    // Analytical 5-way weights (w_i0, w_i1, w_ml0, w_ml1; w4 = 1 - sum) for Mode A direct warp
+    // Clean motion -> pure warped blend (0, 0, p0, 1-p0); severe dual-failure -> slight static fallback
+    float badBoth = smoothstep(0.10, 0.26, min(mae01, mae10)) * (1.0 - fbAgree);
+    float wWarp = 1.0 - 0.35 * badBoth;
+    float p0 = mix(0.5, pick0, occStrength);
+    float wStat = 0.5 * (1.0 - wWarp);
+    imageStore(uOutWeights, gid, vec4(wStat, wStat, wWarp * p0, wWarp * (1.0 - p0)));
+}

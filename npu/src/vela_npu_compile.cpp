@@ -556,7 +556,54 @@ bool writeFileAtomic(const std::string& outPath, const void* data, size_t size) 
   return true;
 }
 
-int detectHtpArch(const QnnInterface_ImplV2_36_t& qnn, Qnn_LogHandle_t logger) {
+int detectHtpArchFromSocId(int sid) {
+  if (sid == 519 || sid == 536 || sid == 603 || sid == 732 || sid == 733 || sid == 757) return 73;
+  if (sid == 557 || sid == 577 || sid == 657 || sid == 658 || sid == 682) return 75;
+  if (sid == 618 || sid == 639 || sid == 706) return 79;
+  if (sid == 660 || sid == 661) return 81;
+  return 0;
+}
+
+int detectHtpArchSysfs(int realSid) {
+  static const char* kSocPaths[] = {
+      "/sys/devices/soc0/soc_id",
+      "/sys/devices/system/soc/soc0/id",
+  };
+  for (const char* p : kSocPaths) {
+    FILE* f = std::fopen(p, "r");
+    if (f) {
+      int sid = 0;
+      int ok = std::fscanf(f, "%d", &sid);
+      std::fclose(f);
+      if (ok == 1) {
+        if (int a = detectHtpArchFromSocId(sid)) return a;
+      }
+    }
+  }
+  if (int a = detectHtpArchFromSocId(realSid)) return a;
+  FILE* f = std::fopen("/proc/device-tree/compatible", "rb");
+  if (f) {
+    char buf[512];
+    size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    buf[n] = '\0';
+    for (size_t i = 0; i < n;) {
+      const char* s = buf + i;
+      if (!std::strcmp(s, "qcom,sm8550") || !std::strcmp(s, "qcom,qcs8550") ||
+          !std::strcmp(s, "qcom,eliza") || !std::strcmp(s, "retroidpocket,duo")) return 73;
+      if (!std::strcmp(s, "qcom,sm8650") || !std::strcmp(s, "qcom,qcs8650") ||
+          !std::strcmp(s, "qcom,sm8650p") || !std::strcmp(s, "qcom,sm8650q") ||
+          !std::strcmp(s, "qcom,sm8650-q")) return 75;
+      if (!std::strcmp(s, "qcom,sm8750") || !std::strcmp(s, "qcom,sun") || !std::strcmp(s, "qcom,sunp")) return 79;
+      if (!std::strcmp(s, "qcom,sm8850") || !std::strcmp(s, "qcom,kaanapali") ||
+          !std::strcmp(s, "qcom,canoe") || !std::strcmp(s, "qcom,canoep")) return 81;
+      i += std::strlen(s) + 1;
+    }
+  }
+  return 0;
+}
+
+int detectHtpArchPlatformInfo(const QnnInterface_ImplV2_36_t& qnn, Qnn_LogHandle_t logger) {
   if (!qnn.deviceGetPlatformInfo) return 0;
   const QnnDevice_PlatformInfo_t* pi = nullptr;
   if (qnn.deviceGetPlatformInfo(logger, &pi) != QNN_SUCCESS || !pi ||
@@ -581,12 +628,65 @@ int detectHtpArch(const QnnInterface_ImplV2_36_t& qnn, Qnn_LogHandle_t logger) {
   return arch;
 }
 
+int detectHtpArch(const QnnInterface_ImplV2_36_t& qnn, Qnn_LogHandle_t logger, int realSid) {
+  int arch = detectHtpArchPlatformInfo(qnn, logger);
+  if (arch == 0) arch = detectHtpArchSysfs(realSid);
+  return arch;
+}
+
+struct QnnGuard {
+  const QnnInterface_ImplV2_36_t& qnn;
+  Qnn_LogHandle_t logger = nullptr;
+  Qnn_BackendHandle_t backend = nullptr;
+  Qnn_DeviceHandle_t device = nullptr;
+  Qnn_ContextHandle_t context = nullptr;
+
+  void freeContext() {
+    if (context && qnn.contextFree) {
+      qnn.contextFree(context, nullptr);
+    }
+    context = nullptr;
+  }
+
+  void freeDevice() {
+    if (device && qnn.deviceFree) {
+      qnn.deviceFree(device);
+    }
+    device = nullptr;
+  }
+
+  ~QnnGuard() {
+    freeContext();
+    freeDevice();
+    if (backend && qnn.backendFree) {
+      qnn.backendFree(backend);
+      backend = nullptr;
+    }
+    if (logger && qnn.logFree) {
+      qnn.logFree(logger);
+      logger = nullptr;
+    }
+    std::fflush(stdout);
+    std::fflush(stderr);
+  }
+};
+
 uint32_t canonicalSocForArch(int arch) {
   switch (arch) {
     case 73: return 43;  // SM8550
     case 75: return 57;  // SM8650
     case 79: return 69;  // SM8750
     case 81: return 87;  // SM8850
+    default: return 0;
+  }
+}
+
+int archForSocModel(uint32_t socModel) {
+  switch (socModel) {
+    case 43: return 73;
+    case 57: return 75;
+    case 69: return 79;
+    case 87: return 81;
     default: return 0;
   }
 }
@@ -598,6 +698,7 @@ void printUsage(const char* prog) {
                "  %s --wpack <pack.wpack> --graph <entry> --out <out.bin> "
                "[--lib <libQnnHtp.so>] [--vtcm <MB>] [--patch-vtcm-mb <MB>] "
                "[--opt <level>] [--hvx-threads <N>] [--param-p <N>] [--soc-model <id>] "
+               "[--slc-alloc [1|0]] [--no-slc-alloc] [--qmem [1|0]] [--no-qmem] "
                "[--prepare-only <1|0>] [--verbose]\n",
                prog, prog);
 }
@@ -616,6 +717,8 @@ int main(int argc, char** argv) {
   int hvxOverride = -1;
   int pOverride = -1;
   int socModelOverride = 0;
+  int slcAllocOverride = -1;
+  int qmemOverride = -1;
   bool prepareOnly = true;
   bool verbose = false;
 
@@ -639,6 +742,20 @@ int main(int argc, char** argv) {
     else if (a == "--hvx-threads") hvxOverride = std::atoi(needNext("--hvx-threads"));
     else if (a == "--param-p") pOverride = std::atoi(needNext("--param-p"));
     else if (a == "--soc-model") socModelOverride = std::atoi(needNext("--soc-model"));
+    else if (a == "--slc-alloc") {
+      if (i + 1 < argc && (std::strcmp(argv[i + 1], "0") == 0 || std::strcmp(argv[i + 1], "1") == 0)) {
+        slcAllocOverride = std::atoi(argv[++i]);
+      } else {
+        slcAllocOverride = 1;
+      }
+    } else if (a == "--no-slc-alloc") slcAllocOverride = 0;
+    else if (a == "--qmem") {
+      if (i + 1 < argc && (std::strcmp(argv[i + 1], "0") == 0 || std::strcmp(argv[i + 1], "1") == 0)) {
+        qmemOverride = std::atoi(argv[++i]);
+      } else {
+        qmemOverride = 1;
+      }
+    } else if (a == "--no-qmem") qmemOverride = 0;
     else if (a == "--prepare-only") prepareOnly = (std::atoi(needNext("--prepare-only")) != 0);
     else if (a == "--verbose") verbose = true;
     else {
@@ -711,6 +828,7 @@ int main(int argc, char** argv) {
   void* h = dlopen(libPath.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (!h) {
     std::fprintf(stderr, "FAIL: dlopen(%s): %s\n", libPath.c_str(), dlerror());
+    std::fflush(stderr);
     return 1;
   }
 
@@ -718,6 +836,7 @@ int main(int argc, char** argv) {
   auto getProviders = reinterpret_cast<GetProvidersFn>(dlsym(h, "QnnInterface_getProviders"));
   if (!getProviders) {
     std::fprintf(stderr, "FAIL: missing QnnInterface_getProviders: %s\n", dlerror());
+    std::fflush(stderr);
     return 1;
   }
 
@@ -725,8 +844,9 @@ int main(int argc, char** argv) {
   uint32_t numProviders = 0;
   Qnn_ErrorHandle_t err = getProviders(&providers, &numProviders);
   if (err != QNN_SUCCESS || !providers || numProviders == 0) {
-    std::fprintf(stderr, "FAIL: QnnInterface_getProviders err=%" PRIu64 " count=%u\n",
-                 static_cast<uint64_t>(err), numProviders);
+    std::fprintf(stderr, "FAIL: QnnInterface_getProviders err=0x%" PRIx64 " (%" PRIu64 ") count=%u\n",
+                 static_cast<uint64_t>(err), static_cast<uint64_t>(err), numProviders);
+    std::fflush(stderr);
     return 1;
   }
 
@@ -739,52 +859,90 @@ int main(int argc, char** argv) {
   }
   const auto& qnn = chosen->QNN_INTERFACE_VER_NAME;
 
-  Qnn_LogHandle_t logger = nullptr;
+  QnnGuard guard{qnn};
+
   if (qnn.logCreate) {
-    qnn.logCreate(qnnLogCallback, verbose ? QNN_LOG_LEVEL_INFO : QNN_LOG_LEVEL_WARN, &logger);
+    qnn.logCreate(qnnLogCallback, verbose ? QNN_LOG_LEVEL_INFO : QNN_LOG_LEVEL_WARN, &guard.logger);
   }
 
-  Qnn_BackendHandle_t backend = nullptr;
-  err = qnn.backendCreate(logger, nullptr, &backend);
+  err = qnn.backendCreate(guard.logger, nullptr, &guard.backend);
   if (err != QNN_SUCCESS) {
-    std::fprintf(stderr, "FAIL: backendCreate err=%" PRIu64 "\n", static_cast<uint64_t>(err));
+    std::fprintf(stderr, "FAIL: backendCreate err=0x%" PRIx64 " (%" PRIu64 ")\n",
+                 static_cast<uint64_t>(err), static_cast<uint64_t>(err));
     return 1;
   }
 
-  int detectedArch = detectHtpArch(qnn, logger);
+  int detectedArch = detectHtpArchPlatformInfo(qnn, guard.logger);
   uint32_t targetSoc = socModelOverride > 0 ? static_cast<uint32_t>(socModelOverride) : 0u;
-  (void)canonicalSocForArch;
 
-  Qnn_DeviceHandle_t device = nullptr;
+  auto createSocDevice = [&](uint32_t socModel) -> Qnn_ErrorHandle_t {
+    if (!qnn.deviceCreate || socModel == 0) return QNN_COMMON_ERROR_NOT_SUPPORTED;
+    QnnHtpDevice_CustomConfig_t devSocCfg{};
+    devSocCfg.option = QNN_HTP_DEVICE_CONFIG_OPTION_SOC;
+    devSocCfg.socModel = socModel;
+    QnnDevice_Config_t devCfg{};
+    devCfg.option = QNN_DEVICE_CONFIG_OPTION_CUSTOM;
+    devCfg.customConfig = &devSocCfg;
+    const QnnDevice_Config_t* devCfgList[] = {&devCfg, nullptr};
+    return qnn.deviceCreate(guard.logger, devCfgList, &guard.device);
+  };
+
   if (qnn.deviceCreate) {
     Qnn_ErrorHandle_t derr = QNN_SUCCESS;
     if (targetSoc > 0) {
-      QnnHtpDevice_CustomConfig_t devSocCfg{};
-      devSocCfg.option = QNN_HTP_DEVICE_CONFIG_OPTION_SOC;
-      devSocCfg.socModel = targetSoc;
-      QnnDevice_Config_t devCfg{};
-      devCfg.option = QNN_DEVICE_CONFIG_OPTION_CUSTOM;
-      devCfg.customConfig = &devSocCfg;
-      const QnnDevice_Config_t* devCfgList[] = {&devCfg, nullptr};
-      derr = qnn.deviceCreate(logger, devCfgList, &device);
+      derr = createSocDevice(targetSoc);
       if (derr != QNN_SUCCESS) {
-        std::fprintf(stderr, "WARN: deviceCreate(soc=%u) err=%" PRIu64 ", falling back to default device\n",
-                     targetSoc, static_cast<uint64_t>(derr));
-        device = nullptr;
+        std::fprintf(stderr, "WARN: deviceCreate(soc=%u) err=0x%" PRIx64 " (%" PRIu64 "), falling back to default device\n",
+                     targetSoc, static_cast<uint64_t>(derr), static_cast<uint64_t>(derr));
+        guard.device = nullptr;
         targetSoc = 0;
-        derr = qnn.deviceCreate(logger, nullptr, &device);
+        derr = qnn.deviceCreate(guard.logger, nullptr, &guard.device);
       }
     } else {
-      derr = qnn.deviceCreate(logger, nullptr, &device);
+      derr = qnn.deviceCreate(guard.logger, nullptr, &guard.device);
     }
     if (derr != QNN_SUCCESS) {
-      std::fprintf(stderr, "WARN: deviceCreate(default) err=%" PRIu64 "\n", static_cast<uint64_t>(derr));
-      device = nullptr;
+      std::fprintf(stderr, "WARN: deviceCreate(default) err=0x%" PRIx64 " (%" PRIu64 ")\n",
+                   static_cast<uint64_t>(derr), static_cast<uint64_t>(derr));
+      guard.device = nullptr;
+      if (prepareOnly) {
+        if (detectedArch == 0) detectedArch = detectHtpArchSysfs(realSid);
+        const int offlineArch = detectedArch ? detectedArch : 73;
+        const uint32_t offlineSoc = canonicalSocForArch(offlineArch);
+        if (offlineSoc > 0) {
+          Qnn_ErrorHandle_t oerr = createSocDevice(offlineSoc);
+          if (oerr == QNN_SUCCESS && guard.device) {
+            targetSoc = offlineSoc;
+            std::fprintf(stderr, "NOTE: switched to offline prepare deviceCreate(soc=%u, arch=v%d)\n",
+                         offlineSoc, offlineArch);
+          } else {
+            std::fprintf(stderr, "WARN: offline deviceCreate(soc=%u) err=0x%" PRIx64 " (%" PRIu64 "), continuing with device=nullptr\n",
+                         offlineSoc, static_cast<uint64_t>(oerr), static_cast<uint64_t>(oerr));
+            guard.device = nullptr;
+          }
+        }
+      }
     }
   }
   if (detectedArch == 0) {
-    detectedArch = detectHtpArch(qnn, logger);
+    detectedArch = detectHtpArch(qnn, guard.logger, realSid);
   }
+  const int effectiveArch = (targetSoc > 0 && archForSocModel(targetSoc) > 0)
+                                ? archForSocModel(targetSoc)
+                                : detectedArch;
+  if (hvxOverride < 0 && effectiveArch == 73 && hvxThreads > 2 &&
+      (graphEntry.rfind("rife", 0) == 0 || graphEntry.rfind("fastsal", 0) == 0 ||
+       graphEntry.rfind("fused_", 0) == 0)) {
+    hvxThreads = 2;
+  }
+  const char* envSlc = std::getenv("VELA_NPU_SLC_ALLOC");
+  const bool wantSlcAlloc = (slcAllocOverride >= 0)
+                                ? (slcAllocOverride != 0)
+                                : ((envSlc && envSlc[0]) ? (std::atoi(envSlc) != 0) : (effectiveArch >= 75));
+  const char* envQmem = std::getenv("VELA_NPU_QMEM");
+  const bool wantQmem = (qmemOverride >= 0)
+                            ? (qmemOverride != 0)
+                            : ((envQmem && envQmem[0]) ? (std::atoi(envQmem) != 0) : false);
 
   std::vector<uint32_t> vtcmCandidates = {vtcmMb};
   if (vtcmOverride <= 0) {
@@ -794,8 +952,8 @@ int main(int argc, char** argv) {
   }
 
   double totalFinMs = 0.0;
-  Qnn_ContextHandle_t context = nullptr;
   uint32_t effectiveP = pVal;
+  bool effectiveSlc = wantSlcAlloc;
   std::vector<uint8_t> bin;
   bool compiledOk = false;
 
@@ -803,7 +961,8 @@ int main(int argc, char** argv) {
     const uint32_t tryVtcmMb = vtcmCandidates[ci];
     totalFinMs = 0.0;
     effectiveP = pVal;
-    context = nullptr;
+    effectiveSlc = wantSlcAlloc;
+    guard.freeContext();
 
     QnnHtpContext_CustomConfig_t htpCtxCfg{};
     htpCtxCfg.option = QNN_HTP_CONTEXT_CONFIG_OPTION_PREPARE_ONLY;
@@ -814,9 +973,50 @@ int main(int argc, char** argv) {
     ctxCfg.customConfig = &htpCtxCfg;
     const void* ctxCfgList[] = {&ctxCfg, nullptr};
 
-    err = qnn.contextCreate(backend, device, prepareOnly ? ctxCfgList : nullptr, &context);
+    const bool startedWithNullDev = (guard.device == nullptr);
+    err = qnn.contextCreate(guard.backend, guard.device, prepareOnly ? ctxCfgList : nullptr, &guard.context);
+    if (err != QNN_SUCCESS && prepareOnly) {
+      const Qnn_ErrorHandle_t firstErr = err;
+      const int offlineArch = detectedArch ? detectedArch : 73;
+      const uint32_t offlineSoc = canonicalSocForArch(offlineArch);
+      if (offlineSoc > 0 && targetSoc != offlineSoc) {
+        std::fprintf(stderr,
+                     "WARN: contextCreate(device=%s) err=0x%" PRIx64 " (%" PRIu64
+                     "), retrying offline prepare with soc=%u (arch=v%d)\n",
+                     guard.device ? "live" : "null",
+                     static_cast<uint64_t>(firstErr), static_cast<uint64_t>(firstErr),
+                     offlineSoc, offlineArch);
+        guard.freeContext();
+        guard.freeDevice();
+        Qnn_ErrorHandle_t derr = createSocDevice(offlineSoc);
+        if (derr == QNN_SUCCESS && guard.device) {
+          targetSoc = offlineSoc;
+          err = qnn.contextCreate(guard.backend, guard.device, ctxCfgList, &guard.context);
+          if (err != QNN_SUCCESS) {
+            std::fprintf(stderr,
+                         "WARN: offline contextCreate(soc=%u) err=0x%" PRIx64 " (%" PRIu64 ")\n",
+                         offlineSoc, static_cast<uint64_t>(err), static_cast<uint64_t>(err));
+          }
+        } else {
+          std::fprintf(stderr,
+                       "WARN: offline deviceCreate(soc=%u) err=0x%" PRIx64 " (%" PRIu64 ")\n",
+                       offlineSoc, static_cast<uint64_t>(derr), static_cast<uint64_t>(derr));
+          guard.device = nullptr;
+        }
+      }
+      if (err != QNN_SUCCESS && !startedWithNullDev) {
+        std::fprintf(stderr,
+                     "WARN: retrying offline contextCreate(device=nullptr) after err=0x%" PRIx64 " (%" PRIu64 ")\n",
+                     static_cast<uint64_t>(err), static_cast<uint64_t>(err));
+        guard.freeContext();
+        guard.freeDevice();
+        targetSoc = 0;
+        err = qnn.contextCreate(guard.backend, nullptr, ctxCfgList, &guard.context);
+      }
+    }
     if (err != QNN_SUCCESS) {
-      std::fprintf(stderr, "FAIL: contextCreate err=%" PRIu64 "\n", static_cast<uint64_t>(err));
+      std::fprintf(stderr, "FAIL: contextCreate err=0x%" PRIx64 " (%" PRIu64 ")\n",
+                   static_cast<uint64_t>(err), static_cast<uint64_t>(err));
       return 1;
     }
 
@@ -839,13 +1039,24 @@ int main(int argc, char** argv) {
     gPCfg.finalizeConfig.value.dataType = QNN_DATATYPE_INT_32;
     gPCfg.finalizeConfig.value.int32Value = static_cast<int32_t>(pVal);
 
+    QnnHtpGraph_CustomConfig_t gSlcCfg{};
+    gSlcCfg.option = QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION;
+    gSlcCfg.optimizationOption.type = QNN_HTP_GRAPH_OPTIMIZATION_TYPE_ENABLE_SLC_ALLOCATOR;
+    gSlcCfg.optimizationOption.floatValue = 1.0f;
+
     QnnGraph_Config_t gc0{QNN_GRAPH_CONFIG_OPTION_CUSTOM, {&gOptCfg}};
     QnnGraph_Config_t gc1{QNN_GRAPH_CONFIG_OPTION_CUSTOM, {&gVtcmCfg}};
     QnnGraph_Config_t gc2{QNN_GRAPH_CONFIG_OPTION_CUSTOM, {&gHvxCfg}};
     QnnGraph_Config_t gc3{QNN_GRAPH_CONFIG_OPTION_CUSTOM, {&gPCfg}};
-    std::vector<const QnnGraph_Config_t*> graphCfgList{&gc0, &gc1, &gc2};
-    if (effectiveP > 0) graphCfgList.push_back(&gc3);
-    graphCfgList.push_back(nullptr);
+    QnnGraph_Config_t gc4{QNN_GRAPH_CONFIG_OPTION_CUSTOM, {&gSlcCfg}};
+    auto buildGraphCfgList = [&]() {
+      std::vector<const QnnGraph_Config_t*> cfg{&gc0, &gc1, &gc2};
+      if (effectiveP > 0) cfg.push_back(&gc3);
+      if (effectiveSlc) cfg.push_back(&gc4);
+      cfg.push_back(nullptr);
+      return cfg;
+    };
+    auto graphCfgList = buildGraphCfgList();
 
     bool vtcmFailed = false;
     const char* failStage = "";
@@ -853,14 +1064,26 @@ int main(int argc, char** argv) {
 
     for (auto& sg : subgraphs) {
       Qnn_GraphHandle_t graph = nullptr;
-      err = qnn.graphCreate(context, sg.graphName.c_str(), graphCfgList.data(), &graph);
+      err = qnn.graphCreate(guard.context, sg.graphName.c_str(), graphCfgList.data(), &graph);
+      if (err != QNN_SUCCESS && effectiveSlc) {
+        const uint64_t code = QNN_GET_ERROR_CODE(err);
+        if (code == QNN_COMMON_ERROR_NOT_SUPPORTED || code == QNN_COMMON_ERROR_INVALID_ARGUMENT ||
+            code == 6000u || code == 6020u || code == 6021u) {
+          std::fprintf(stderr,
+                       "NOTE: ENABLE_SLC_ALLOCATOR unsupported by runtime (err=0x%" PRIx64 "), continuing without SLC allocator\n",
+                       static_cast<uint64_t>(err));
+          effectiveSlc = false;
+          graphCfgList = buildGraphCfgList();
+          err = qnn.graphCreate(guard.context, sg.graphName.c_str(), graphCfgList.data(), &graph);
+        }
+      }
       if (err != QNN_SUCCESS && effectiveP > 0 &&
           QNN_GET_ERROR_CODE(err) == QNN_COMMON_ERROR_NOT_SUPPORTED) {
         std::fprintf(stderr, "NOTE: FINALIZE_CONFIG(P=%u) unsupported by runtime, continuing without P\n",
                      effectiveP);
         effectiveP = 0;
-        graphCfgList = {&gc0, &gc1, &gc2, nullptr};
-        err = qnn.graphCreate(context, sg.graphName.c_str(), graphCfgList.data(), &graph);
+        graphCfgList = buildGraphCfgList();
+        err = qnn.graphCreate(guard.context, sg.graphName.c_str(), graphCfgList.data(), &graph);
       }
       if (err != QNN_SUCCESS) {
         failStage = "graphCreate";
@@ -879,7 +1102,8 @@ int main(int argc, char** argv) {
         qt.v2.dataType = wt.dataType;
         qt.v2.rank = static_cast<uint32_t>(wt.dims.size());
         qt.v2.dimensions = wt.dims.empty() ? nullptr : wt.dims.data();
-        qt.v2.memType = QNN_TENSORMEMTYPE_RAW;
+        const bool isIoTensor = (wt.type == QNN_TENSOR_TYPE_APP_WRITE || wt.type == QNN_TENSOR_TYPE_APP_READ);
+        qt.v2.memType = (wantQmem && isIoTensor) ? QNN_TENSORMEMTYPE_MEMHANDLE : QNN_TENSORMEMTYPE_RAW;
         qt.v2.sparseParams.type = QNN_SPARSE_LAYOUT_UNDEFINED;
 
         if (wt.quantEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) {
@@ -903,6 +1127,8 @@ int main(int argc, char** argv) {
         if (wt.type == QNN_TENSOR_TYPE_STATIC) {
           qt.v2.clientBuf.data = wt.rawData.data();
           qt.v2.clientBuf.dataSize = static_cast<uint32_t>(wt.rawData.size());
+        } else if (wantQmem && isIoTensor) {
+          qt.v2.memHandle = nullptr;
         } else {
           qt.v2.clientBuf.data = nullptr;
           qt.v2.clientBuf.dataSize = 0;
@@ -910,9 +1136,9 @@ int main(int argc, char** argv) {
 
         err = qnn.tensorCreateGraphTensor(graph, &qt);
         if (err != QNN_SUCCESS) {
-          std::fprintf(stderr, "FAIL: tensorCreateGraphTensor(%s:%s) err=%" PRIu64 "\n",
-                       sg.graphName.c_str(), wt.name.c_str(), static_cast<uint64_t>(err));
-          if (qnn.contextFree) qnn.contextFree(context, nullptr);
+          std::fprintf(stderr, "FAIL: tensorCreateGraphTensor(%s:%s) err=0x%" PRIx64 " (%" PRIu64 ")\n",
+                       sg.graphName.c_str(), wt.name.c_str(),
+                       static_cast<uint64_t>(err), static_cast<uint64_t>(err));
           return 1;
         }
         wt.qnn = qt;
@@ -969,9 +1195,9 @@ int main(int argc, char** argv) {
 
           err = qnn.tensorCreateGraphTensor(graph, &p.tensorParam);
           if (err != QNN_SUCCESS) {
-            std::fprintf(stderr, "FAIL: tensorCreateGraphTensor(param %s:%s) err=%" PRIu64 "\n",
-                         wn.name.c_str(), tp.tensorName.c_str(), static_cast<uint64_t>(err));
-            if (qnn.contextFree) qnn.contextFree(context, nullptr);
+            std::fprintf(stderr, "FAIL: tensorCreateGraphTensor(param %s:%s) err=0x%" PRIx64 " (%" PRIu64 ")\n",
+                         wn.name.c_str(), tp.tensorName.c_str(),
+                         static_cast<uint64_t>(err), static_cast<uint64_t>(err));
             return 1;
           }
           params.push_back(p);
@@ -991,9 +1217,9 @@ int main(int argc, char** argv) {
 
         err = qnn.graphAddNode(graph, op);
         if (err != QNN_SUCCESS) {
-          std::fprintf(stderr, "FAIL: graphAddNode(%s:%s) err=%" PRIu64 "\n",
-                       wn.name.c_str(), wn.opType.c_str(), static_cast<uint64_t>(err));
-          if (qnn.contextFree) qnn.contextFree(context, nullptr);
+          std::fprintf(stderr, "FAIL: graphAddNode(%s:%s) err=0x%" PRIx64 " (%" PRIu64 ")\n",
+                       wn.name.c_str(), wn.opType.c_str(),
+                       static_cast<uint64_t>(err), static_cast<uint64_t>(err));
           return 1;
         }
       }
@@ -1011,33 +1237,33 @@ int main(int argc, char** argv) {
     }
 
     if (vtcmFailed) {
-      if (qnn.contextFree) qnn.contextFree(context, nullptr);
-      context = nullptr;
+      guard.freeContext();
       if (ci + 1 < vtcmCandidates.size()) {
-        std::fprintf(stderr, "NOTE: graph compile failed at vtcm=%u MB (%s err=%" PRIu64 "), retrying with vtcm=%u MB\n",
-                     tryVtcmMb, failStage, static_cast<uint64_t>(failErr), vtcmCandidates[ci + 1]);
+        std::fprintf(stderr, "NOTE: graph compile failed at vtcm=%u MB (%s err=0x%" PRIx64 " (%" PRIu64 ")), retrying with vtcm=%u MB\n",
+                     tryVtcmMb, failStage,
+                     static_cast<uint64_t>(failErr), static_cast<uint64_t>(failErr),
+                     vtcmCandidates[ci + 1]);
         continue;
       }
-      std::fprintf(stderr, "FAIL: %s err=%" PRIu64 " (vtcm=%u MB)\n",
-                   failStage, static_cast<uint64_t>(failErr), tryVtcmMb);
+      std::fprintf(stderr, "FAIL: %s err=0x%" PRIx64 " (%" PRIu64 ") (vtcm=%u MB)\n",
+                   failStage, static_cast<uint64_t>(failErr), static_cast<uint64_t>(failErr), tryVtcmMb);
       return 1;
     }
 
     Qnn_ContextBinarySize_t binSize = 0;
-    err = qnn.contextGetBinarySize(context, &binSize);
+    err = qnn.contextGetBinarySize(guard.context, &binSize);
     if (err != QNN_SUCCESS || binSize == 0) {
-      std::fprintf(stderr, "FAIL: contextGetBinarySize err=%" PRIu64 " sz=%" PRIu64 "\n",
-                   static_cast<uint64_t>(err), static_cast<uint64_t>(binSize));
-      if (qnn.contextFree) qnn.contextFree(context, nullptr);
+      std::fprintf(stderr, "FAIL: contextGetBinarySize err=0x%" PRIx64 " (%" PRIu64 ") sz=%" PRIu64 "\n",
+                   static_cast<uint64_t>(err), static_cast<uint64_t>(err), static_cast<uint64_t>(binSize));
       return 1;
     }
 
     bin.assign(static_cast<size_t>(binSize), 0);
     Qnn_ContextBinarySize_t writtenSize = 0;
-    err = qnn.contextGetBinary(context, bin.data(), binSize, &writtenSize);
+    err = qnn.contextGetBinary(guard.context, bin.data(), binSize, &writtenSize);
     if (err != QNN_SUCCESS) {
-      std::fprintf(stderr, "FAIL: contextGetBinary err=%" PRIu64 "\n", static_cast<uint64_t>(err));
-      if (qnn.contextFree) qnn.contextFree(context, nullptr);
+      std::fprintf(stderr, "FAIL: contextGetBinary err=0x%" PRIx64 " (%" PRIu64 ")\n",
+                   static_cast<uint64_t>(err), static_cast<uint64_t>(err));
       return 1;
     }
     bin.resize(static_cast<size_t>(writtenSize));
@@ -1064,14 +1290,9 @@ int main(int argc, char** argv) {
   double totalMs = std::chrono::duration<double, std::milli>(tEnd - tStart).count();
   long hwmKb = readProcStatusKb("VmHWM");
 
-  std::printf("COMPILE_OK graph=%s subgraphs=%u arch=v%d soc=%u vtcm=%u patched_vtcm=%d opt=%u p=%u "
-              "finalize_ms=%.1f total_ms=%.1f bin_bytes=%zu vm_hwm_kb=%ld\n",
-              graphEntry.c_str(), target->numSubgraphs, detectedArch, targetSoc, vtcmMb, patchVtcmMb, optLevel, effectiveP,
-              totalFinMs, totalMs, bin.size(), hwmKb);
-
-  if (qnn.contextFree) qnn.contextFree(context, nullptr);
-  if (device && qnn.deviceFree) qnn.deviceFree(device);
-  if (qnn.backendFree) qnn.backendFree(backend);
-  if (logger && qnn.logFree) qnn.logFree(logger);
+  std::printf("COMPILE_OK graph=%s subgraphs=%u arch=v%d soc=%u vtcm=%u patched_vtcm=%d opt=%u hvx=%" PRIu64 " p=%u "
+              "slc=%d qmem=%d finalize_ms=%.1f total_ms=%.1f bin_bytes=%zu vm_hwm_kb=%ld\n",
+              graphEntry.c_str(), target->numSubgraphs, detectedArch, targetSoc, vtcmMb, patchVtcmMb, optLevel, hvxThreads, effectiveP,
+              effectiveSlc ? 1 : 0, wantQmem ? 1 : 0, totalFinMs, totalMs, bin.size(), hwmKb);
   return 0;
 }

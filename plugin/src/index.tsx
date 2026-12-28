@@ -77,6 +77,7 @@ type UserSettings = {
   paused_all?: boolean;
   os_warning?: OsWarning | null;
   metalfx?: MetalFxState | null;
+  device?: { soc?: string; gpu?: string | null; npu_arch?: string | null; npu?: boolean } | null;
 };
 // MetalFX: a macOS game through Machlator (py_modules/metalfx.py, VK_LAYER_VELA_mtlfx)
 type MetalFxMode = "off" | "fsr4" | "fsr4fast";
@@ -91,13 +92,15 @@ type NpuConflict = {
   detail: string;
   tokens: string[];
 };
-type SrModelId = "off" | "enhance" | "cunny" | "cunny_hq";
-type SrResId = "game" | "480p" | "540p" | "600p" | "648p" | "720p" | "800p";
-type SrInResId = "auto" | "540p" | "600p" | "720p" | "800p" | "900p" | "960p";
+type SrModelId = "off" | "enhance" | "cunny" | "cunny_hq" | "qsr_m3x" | "qsr_l3x";
+type SrResId = "game" | "360p" | "480p" | "540p" | "600p" | "648p" | "720p" | "800p";
+type SrInResId = "auto" | "360p" | "540p" | "600p" | "720p" | "800p" | "900p" | "960p";
 type FgMultId = "auto" | 2 | 3 | 4;
 type FgQualityId = "ultra" | "quality" | "fast";
 type FgLatencyId = "microlag" | "zerolag" | "buffered";
-type SrModelInfo = { id: "enhance" | "cunny" | "cunny_hq"; name: string; tag: string; ready: boolean };
+type FgEngineId = "auto" | "npu" | "qcom_bm" | "qcom_hybrid";
+type VrsModeId = "off" | "balanced" | "performance";
+type SrModelInfo = { id: "enhance" | "cunny" | "cunny_hq" | "qsr_m3x" | "qsr_l3x"; name: string; tag: string; ready: boolean };
 type NpuExtraState = {
   sr: SrModelId | "qsr" | "sesr" | "quality" | "ultra" | "performance";
   sr_res?: SrResId;
@@ -127,6 +130,12 @@ type NpuExtraState = {
   fg_crop_4x3?: "auto" | "on" | "off";
   fg_hw_pacing?: "auto" | "on" | "off";
   fg_depth_guide?: "off" | "on" | "auto";
+  fg_engine?: FgEngineId;
+  fg_engine_resolved?: "npu" | "qcom_bm" | "qcom_hybrid";
+  fg_engine_supported?: boolean;
+  vrs_mode?: VrsModeId;
+  vrs_armed?: boolean;
+  vrs_needs_restart?: boolean;
   compare?: number;
   ac_auto_switch?: boolean;
   intent_preset?: "custom" | "endurance" | "balanced" | "sharpest" | "streamboost";
@@ -143,6 +152,8 @@ type NpuExtraState = {
   sr_ready: boolean;
   sr_cunny_ready?: boolean;
   sr_cunny_hq_ready?: boolean;
+  sr_qsr_m3x_ready?: boolean;
+  sr_qsr_l3x_ready?: boolean;
   sr_ultra_ready?: boolean;
   fg_ready: boolean;
   active: boolean;
@@ -184,6 +195,7 @@ type GameState = {
   npu_can_migrate?: boolean;
   os_warning?: OsWarning | null;
   metalfx?: MetalFxState | null;
+  device?: { soc?: string; gpu?: string | null; npu_arch?: string | null; npu?: boolean } | null;
 };
 type Pending = { key: string; appid: string; why: string[] };
 type ReportPanel = { configured: boolean; rate_left: number; auto_prompt: boolean; pending: Pending | null };
@@ -202,6 +214,7 @@ type NpuUpdateJob = {
   stage: string;
   error: string | null;
   error_code?: string | null;
+  error_detail?: string | null;
   rolled_back?: boolean;
   exit_code: number | null;
   lines: string[];
@@ -211,6 +224,9 @@ type NpuUpdateStatus = {
   install_mode?: "user" | "sysext" | null;
   rootless_ready?: boolean;
   can_migrate?: boolean;
+  chip_supported?: boolean;
+  chip_note?: string | null;
+  cdsp_present?: boolean;
   latest_pkg: number | null;
   latest_tag: string | null;
   raw_size: number | null;
@@ -218,7 +234,7 @@ type NpuUpdateStatus = {
   passwordless: boolean;
   job: NpuUpdateJob;
 };
-type NpuUpdateStartRes = { ok: boolean; need_password?: boolean; error?: string; passwordless?: boolean; already_running?: boolean; mode?: "user" | "sysext" };
+type NpuUpdateStartRes = { ok: boolean; need_password?: boolean; error?: string; passwordless?: boolean; already_running?: boolean; mode?: "user" | "sysext" | "migrate" | "uninstall_sysext" };
 type NpuUninstallRes = { ok: boolean; uninstalled?: boolean; error?: string };
 
 function wrap<A extends any[], T>(name: string) {
@@ -233,6 +249,7 @@ const api = {
   game: wrap<[appid: string, window: string | null, launch: string | null], GameState>("game_state"),
   applyModel: wrap<[appid: string, model: string, launch: string | null, resolution: string | null], Switched>("apply_model"),
   setFastGrid: wrap<[appid: string, grid: number], { fastgrid: number }>("set_fast_grid"),
+  setDrsTargetFps: wrap<[appid: string, targetFps: number, minScale?: number | null, maxScale?: number | null], { drs_target_fps: number; drs_min_scale?: number | null; drs_max_scale?: number | null }>("set_drs_target_fps"),
   setNpuExact: wrap<[appid: string, exact: boolean], { npuexact: number }>("set_npu_exact"),
   setFsr4GpuFallback: wrap<[appid: string, gpuOnly: boolean], { npu: number }>("set_fsr4_gpu_fallback"),
   setNpuSelfcheckMode: wrap<[mode: "auto" | "fg_only" | "off", password?: string | null], { selfcheck_mode: string; needs_password?: boolean; service: any }>("set_npu_selfcheck_mode"),
@@ -246,7 +263,7 @@ const api = {
   applyIntentPreset: wrap<[appid: string, preset: "off" | "custom" | "endurance" | "balanced" | "sharpest" | "streamboost", launch: string | null, resolution?: string | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_intent_preset"),
   applySrPreset: wrap<[appid: string, preset: "off" | "custom" | "light" | "balanced" | "sharpest" | "streamboost", launch: string | null, resolution?: string | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_sr_preset"),
   applyFgPreset: wrap<[appid: string, preset: "off" | "custom" | "endurance" | "balanced" | "sharpest" | "streamboost", launch: string | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_fg_preset"),
-  applyNpuWaves: wrap<[appid: string, launch: string | null, fgReflex?: boolean | null, fgCrtBeam?: boolean | null, fgHudAuto?: boolean | null, fgHudOffset?: number | null, fgHudDebug?: boolean | null, fgCrop4x3?: "auto" | "on" | "off" | null, fgHwPacing?: "auto" | "on" | "off" | null, compare?: number | null, acAutoSwitch?: boolean | null, srDeblock?: number | null, esportsBypass?: boolean | null, fgDepthGuide?: "off" | "on" | "auto" | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_waves"),
+  applyNpuWaves: wrap<[appid: string, launch: string | null, fgReflex?: boolean | null, fgCrtBeam?: boolean | null, fgHudAuto?: boolean | null, fgHudOffset?: number | null, fgHudDebug?: boolean | null, fgCrop4x3?: "auto" | "on" | "off" | null, fgHwPacing?: "auto" | "on" | "off" | null, compare?: number | null, acAutoSwitch?: boolean | null, srDeblock?: number | null, esportsBypass?: boolean | null, fgDepthGuide?: "off" | "on" | "auto" | null, fgEngine?: FgEngineId | null, vrsMode?: VrsModeId | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_waves"),
   setAnticheatOverride: wrap<[appid: string, enabled: boolean], { anticheat_override: boolean }>("set_anticheat_override"),
   getSettings: wrap<[], UserSettings>("get_settings"),
   setLang: wrap<[code: LangPref], { lang: LangPref }>("set_lang"),
@@ -268,6 +285,7 @@ const api = {
   npuMigrateUser: wrap<[password: string], NpuUpdateStartRes>("npu_migrate_user"),
   checkNpuUpdate: wrap<[ttl?: number], { has_update?: boolean }>("check_npu_update"),
   uninstallNpuUser: wrap<[], NpuUninstallRes>("uninstall_npu_user"),
+  uninstallNpuSysext: wrap<[password: string], NpuUpdateStartRes>("uninstall_npu_sysext"),
   metalfxSet: wrap<[appid: string, mode: MetalFxMode], MetalFxState>("metalfx_set"),
 };
 
@@ -845,30 +863,50 @@ function npuJobError(job: NpuUpdateJob | undefined): string | null {
   if (!job || job.state !== "error") return null;
   const code = job.error_code || (job.error === "bad_password" ? "bad_password" : "");
   if (code === "bad_password") return t("npu_upd.errPw");
+  if (code === "unsupported_chip") return t("npu_upd.errUnsupportedChip");
+  if (code === "dsp_mismatch") return t("npu_upd.errDspMismatch");
   if (code === "network") return t("npu_upd.errNet");
   if (code === "sha256_mismatch" || code === "checksum") return t("npu_upd.errHash");
   if (code === "no_space") return t("npu_upd.errSpace");
-  if (code === "no_dsp_part" || code === "no_cdsp") return t("npu_upd.errDsp");
+  if (code === "no_cdsp") return t("npu_upd.errNoCdsp");
+  if (code === "no_dsp_part") return t("npu_upd.errDsp");
   if (code === "daemon_busy" || code === "cdsp_busy") return t("npu_upd.errBusy");
   if (code === "service_failed" || code === "service_start_failed") return t("npu_upd.errService");
   if (code === "graph_check_failed" || code === "selfcheck_failed") return t("npu_upd.errCheck");
   return t("npu_upd.errFail", { e: job.error ?? "?" });
 }
 
+function friendlySelfcheckError(raw: string): string {
+  const s = String(raw || "").trim();
+  const code = s.startsWith("selfcheck_err:") ? s.slice("selfcheck_err:".length).trim() : s;
+  const lo = code.toLowerCase();
+  if (lo === "bad_password" || lo.includes("incorrect") || lo.includes("password")) return t("sys.selfcheckErr.bad_password");
+  if (lo === "no_cdsp" || lo.includes("fastrpc-cdsp")) return t("sys.selfcheckErr.no_cdsp");
+  if (lo === "dsp_mismatch" || lo.includes("0x80000416")) return t("sys.selfcheckErr.dsp_mismatch");
+  if (lo === "selfcheck_failed") return t("sys.selfcheckErr.selfcheck_failed");
+  if (lo === "hardware_init") return t("sys.selfcheckErr.hardware_init");
+  if (lo === "timeout" || lo.includes("timed out") || lo.includes("timeout")) return t("sys.selfcheckErr.timeout");
+  return t("sys.selfcheckErr.service_failed");
+}
+
 function NpuUpdateCard({ visible, onDone }: { visible: boolean; onDone: () => void }) {
   const [st, setSt] = useState<NpuUpdateStatus | null>(null);
   const [askPw, setAskPw] = useState(false);
-  const [migrateMode, setMigrateMode] = useState(false);
+  const [pwAction, setPwAction] = useState<"install" | "migrate" | "uninstall_sysext">("install");
   const [pw, setPw] = useState("");
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [confirmUninstall, setConfirmUninstall] = useState(false);
   const [uninstalling, setUninstalling] = useState(false);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const lastActionRef = useRef<"install" | "migrate" | "uninstall_sysext">("install");
 
   const pollStatus = (refreshRemote = false) => {
     api.npuUpdateStatus(refreshRemote).then((s) => {
       setSt((prev) => {
-        if (prev?.job.state === "running" && (s.job.state === "ok" || s.job.state === "ok_npu_off")) {
+        if (prev?.job.state === "running" && (s.job.state === "ok" || s.job.state === "ok_npu_off" || s.job.state === "error")) {
+          if (s.job.state === "ok" && lastActionRef.current === "uninstall_sysext") {
+            setInfoMsg(t("npu_upd.uninstalled"));
+          }
           onDone();
         }
         return s;
@@ -892,24 +930,33 @@ function NpuUpdateCard({ visible, onDone }: { visible: boolean; onDone: () => vo
     return () => clearInterval(h);
   }, [visible, running]);
 
-  const trigger = async (pass: string, isMigrate = migrateMode) => {
+  const trigger = async (pass: string, action: "install" | "migrate" | "uninstall_sysext" = pwAction) => {
     setErrMsg(null);
     setInfoMsg(null);
     try {
-      const r = isMigrate ? await api.npuMigrateUser(pass) : await api.npuUpdateStart(pass);
+      const r = action === "migrate"
+        ? await api.npuMigrateUser(pass)
+        : action === "uninstall_sysext"
+          ? await api.uninstallNpuSysext(pass)
+          : await api.npuUpdateStart(pass);
       if (r.need_password) {
-        setMigrateMode(isMigrate);
+        setConfirmUninstall(false);
+        setPwAction(action);
         setAskPw(true);
         return;
       }
       if (!r.ok) {
         if (r.error === "game_running") setErrMsg(t("npu_upd.errGame"));
+        else if (r.error === "unsupported_chip") setErrMsg(t("npu_upd.errUnsupportedChip"));
+        else if (r.error === "no_cdsp") setErrMsg(t("npu_upd.errNoCdsp"));
         else setErrMsg(t("npu_upd.errFail", { e: r.error ?? "?" }));
         return;
       }
+      lastActionRef.current = action;
       setPw("");
       setAskPw(false);
-      setMigrateMode(false);
+      setConfirmUninstall(false);
+      setPwAction("install");
       pollStatus(false);
     } catch (e: any) {
       setErrMsg(t("npu_upd.errFail", { e: String(e?.message ?? e) }));
@@ -940,6 +987,9 @@ function NpuUpdateCard({ visible, onDone }: { visible: boolean; onDone: () => vo
 
   const inst = st?.installed_pkg;
   const latest = st?.latest_pkg;
+  const chipUnsupported = st?.chip_supported === false;
+  const hideInstall = chipUnsupported && inst == null;
+  const canUninstall = st?.install_mode === "user" || st?.install_mode === "sysext";
   const stageKey = st?.job.stage ? `npu_upd.stage.${st.job.stage}` : "";
   const stageText = stageKey ? tOr(stageKey, t("npu_upd.running")) : t("npu_upd.running");
   let btnLabel = t("npu_upd.installAny");
@@ -959,17 +1009,28 @@ function NpuUpdateCard({ visible, onDone }: { visible: boolean; onDone: () => vo
           {st?.has_update && latest ? ` → v${latest}` : ""}
         </span>
       </div>
-      {!askPw ? (
+      {hideInstall ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <div style={{ ...SMALL, color: "#94a3b8" }}>{t("npu_upd.unsupportedChip")}</div>
+          {st?.chip_note && (
+            <div style={{ fontSize: 10.5, color: "#64748b", wordBreak: "break-word", lineHeight: 1.3 }}>
+              {st.chip_note}
+            </div>
+          )}
+        </div>
+      ) : st?.cdsp_present === false && !running ? (
+        <div style={AMBER_PILL}>{t("npu_upd.errNoCdsp")}</div>
+      ) : !askPw ? (
         <VelaBtn
           variant={st?.has_update || inst == null ? "primary" : "action"}
           busy={running || uninstalling}
-          onClick={() => trigger("", false)}
+          onClick={() => trigger("", "install")}
         >
           {btnLabel}
         </VelaBtn>
       ) : (
         <Focusable
-          onCancelButton={() => { if (!running) { setAskPw(false); setMigrateMode(false); setPw(""); setErrMsg(null); } }}
+          onCancelButton={() => { if (!running) { setAskPw(false); setPwAction("install"); setPw(""); setErrMsg(null); } }}
           style={{ display: "flex", flexDirection: "column", gap: 6 }}
           flow-children="column"
         >
@@ -982,23 +1043,28 @@ function NpuUpdateCard({ visible, onDone }: { visible: boolean; onDone: () => vo
           />
           <div style={{ ...SMALL, color: "#94a3b8" }}>{t("npu_upd.pwHint")}</div>
           <Focusable style={{ display: "flex", gap: 6 }} flow-children="row">
-            <VelaBtn variant="primary" busy={running} onClick={() => trigger(pw, migrateMode)} style={{ flex: 1 }}>
+            <VelaBtn variant="primary" busy={running} onClick={() => trigger(pw, pwAction)} style={{ flex: 1 }}>
               {t("npu_upd.confirm")}
             </VelaBtn>
-            <VelaBtn onClick={() => { setAskPw(false); setMigrateMode(false); setPw(""); setErrMsg(null); }} style={{ flex: 1 }}>
+            <VelaBtn onClick={() => { setAskPw(false); setPwAction("install"); setPw(""); setErrMsg(null); }} style={{ flex: 1 }}>
               {t("npu_upd.cancel")}
             </VelaBtn>
           </Focusable>
         </Focusable>
       )}
-      {st?.install_mode === "user" && !running && !askPw && (
+      {canUninstall && !running && !askPw && (
         !confirmUninstall ? (
           <VelaBtn busy={uninstalling} onClick={() => setConfirmUninstall(true)} style={{ fontSize: 11.5, padding: "6px 10px" }}>
             {t("npu_upd.uninstallUser")}
           </VelaBtn>
         ) : (
           <Focusable style={{ display: "flex", gap: 6 }} flow-children="row">
-            <VelaBtn variant="primary" busy={uninstalling} onClick={doUninstallUser} style={{ flex: 1, fontSize: 11.5 }}>
+            <VelaBtn
+              variant="primary"
+              busy={uninstalling}
+              onClick={() => (st?.install_mode === "sysext" ? trigger("", "uninstall_sysext") : doUninstallUser())}
+              style={{ flex: 1, fontSize: 11.5 }}
+            >
               {t("npu_upd.uninstallConfirm")}
             </VelaBtn>
             <VelaBtn busy={uninstalling} onClick={() => setConfirmUninstall(false)} style={{ flex: 1, fontSize: 11.5 }}>
@@ -1007,10 +1073,10 @@ function NpuUpdateCard({ visible, onDone }: { visible: boolean; onDone: () => vo
           </Focusable>
         )
       )}
-      {st?.can_migrate && st?.install_mode === "sysext" && !running && !askPw && (
+      {st?.can_migrate && st?.install_mode === "sysext" && !running && !askPw && !hideInstall && (
         <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
           <div style={{ ...SMALL, color: "#94a3b8" }}>{t("npu_upd.canMigrate")}</div>
-          <VelaBtn busy={running} onClick={() => trigger("", true)} style={{ fontSize: 11.5, padding: "6px 10px" }}>
+          <VelaBtn busy={running} onClick={() => trigger("", "migrate")} style={{ fontSize: 11.5, padding: "6px 10px" }}>
             {t("npu_upd.switchUser")}
           </VelaBtn>
         </Focusable>
@@ -1020,15 +1086,22 @@ function NpuUpdateCard({ visible, onDone }: { visible: boolean; onDone: () => vo
           {st.job.lines[st.job.lines.length - 1]}
         </div>
       ) : null}
-      {st?.job.state === "ok" && <div style={{ ...SMALL, color: "#4ade80", fontWeight: 600 }}>✓ {t("npu_upd.done")}</div>}
+      {st?.job.state === "ok" && lastActionRef.current !== "uninstall_sysext" && (
+        <div style={{ ...SMALL, color: "#4ade80", fontWeight: 600 }}>✓ {t("npu_upd.done")}</div>
+      )}
       {st?.job.state === "ok_npu_off" && <div style={AMBER_PILL}>{t("npu_upd.doneGpuFallback")}</div>}
       {infoMsg && <div style={{ ...SMALL, color: "#6ee7b7" }}>{infoMsg}</div>}
       {(errMsg || jobErr) && (
         <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
           <div style={{ ...SMALL, color: "#fcd34d" }}>{errMsg ?? jobErr}</div>
+          {!errMsg && st?.job.error_detail && (
+            <div style={{ fontSize: 10.5, color: "#cbd5e1", wordBreak: "break-word", lineHeight: 1.3 }}>
+              {st.job.error_detail}
+            </div>
+          )}
           {st?.job.rolled_back && <div style={{ ...SMALL, color: "#93c5fd" }}>{t("npu_upd.rolledBack")}</div>}
-          {st?.job.state === "error" && !running && !askPw && (
-            <VelaBtn onClick={() => trigger("", false)} style={{ fontSize: 11.5, padding: "5px 10px" }}>
+          {st?.job.state === "error" && !running && !askPw && !hideInstall && (
+            <VelaBtn onClick={() => trigger("", lastActionRef.current)} style={{ fontSize: 11.5, padding: "5px 10px" }}>
               {t("npu_upd.tryAgain")}
             </VelaBtn>
           )}
@@ -1266,6 +1339,10 @@ function Content() {
     if (!game) return;
     await api.setFastGrid(game.appid, grid);
   });
+  const pickDrsTargetFps = (targetFps: number) => run(async () => {
+    if (!game) return;
+    await api.setDrsTargetFps(game.appid, targetFps);
+  });
   const setNpuExactLive = (exact: boolean) => run(async () => {
     if (!game) return;
     await api.setNpuExact(game.appid, exact);
@@ -1286,7 +1363,7 @@ function Content() {
       setSelfcheckNeedPw(false);
       setSelfcheckPw("");
     } catch (e: any) {
-      setSelfcheckErr(String(e?.message ?? e));
+      setSelfcheckErr(friendlySelfcheckError(String(e?.message ?? e)));
     }
   });
   const startSysNpuMigrate = (password?: string) => run(async () => {
@@ -1299,13 +1376,15 @@ function Content() {
         return;
       }
       if (!r?.ok) {
-        setSelfcheckErr(r?.error === "game_running" ? t("npu_upd.errGame") : String(r?.error ?? "?"));
+        if (r?.error === "game_running") setSelfcheckErr(t("npu_upd.errGame"));
+        else if (r?.error === "no_cdsp") setSelfcheckErr(t("npu_upd.errNoCdsp"));
+        else setSelfcheckErr(friendlySelfcheckError(String(r?.error ?? "")));
         return;
       }
       setSelfcheckNeedPw(false);
       setSelfcheckPw("");
     } catch (e: any) {
-      setSelfcheckErr(String(e?.message ?? e));
+      setSelfcheckErr(friendlySelfcheckError(String(e?.message ?? e)));
     }
   });
   const doResetGame = () => run(async () => {
@@ -1409,7 +1488,7 @@ function Content() {
     fgReflex?: boolean; fgCrtBeam?: boolean; fgHudAuto?: boolean; fgHudOffset?: number;
     fgHudDebug?: boolean; fgCrop4x3?: "auto" | "on" | "off"; fgHwPacing?: "auto" | "on" | "off";
     compare?: number; acAutoSwitch?: boolean; srDeblock?: number; esportsBypass?: boolean;
-    fgDepthGuide?: "off" | "on" | "auto";
+    fgDepthGuide?: "off" | "on" | "auto"; fgEngine?: FgEngineId; vrsMode?: VrsModeId;
   }) => run(async () => {
     if (!game) return;
     const launch = await launchOptions(game.appid);
@@ -1420,10 +1499,45 @@ function Content() {
       opts.fgCrop4x3 ?? null, opts.fgHwPacing ?? null,
       opts.compare ?? null, opts.acAutoSwitch ?? null,
       opts.srDeblock ?? null, opts.esportsBypass ?? null,
-      opts.fgDepthGuide ?? null,
+      opts.fgDepthGuide ?? null, opts.fgEngine ?? null, opts.vrsMode ?? null,
     );
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
   });
+  const renderVrsControl = () => {
+    if (!nx || blocked) return null;
+    const curVrs: VrsModeId = nx.vrs_mode === "balanced" ? "balanced" : nx.vrs_mode === "performance" ? "performance" : "off";
+    const vrsOpts: readonly { id: VrsModeId; label: string }[] = [
+      { id: "off", label: t("npu_extra.vrs.off") },
+      { id: "balanced", label: t("npu_extra.vrs.balanced") },
+      { id: "performance", label: t("npu_extra.vrs.performance") },
+    ];
+    return (
+      <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
+          <span style={SECTION_LABEL}>{t("npu_extra.vrs.label")}</span>
+          <span style={{ fontSize: 10.5, color: curVrs !== "off" ? "#7dd3fc" : "#94a3b8" }}>
+            {curVrs === "off" ? t("npu_extra.vrs.off") : nx.vrs_armed ? t("npu_extra.sr.sharpLive") : t(`npu_extra.vrs.${curVrs}` as Key)}
+          </span>
+        </div>
+        <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
+          {vrsOpts.map((opt) => {
+            const lit = curVrs === opt.id;
+            return (
+              <VelaBtn key={opt.id} variant="tile" active={lit} busy={busy}
+                onClick={() => !lit && updateNpuWaves({ vrsMode: opt.id })}
+                style={{ flex: 1, padding: "6px 3px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600, ...ELLIPSIS }}>
+                {opt.label}
+              </VelaBtn>
+            );
+          })}
+        </Focusable>
+        <div style={HINT_LINE}>{t("npu_extra.vrs.hint")}</div>
+        {nx.vrs_needs_restart && (
+          <div style={AMBER_PILL}>↻ {t("npu_extra.vrs.restartNote")}</div>
+        )}
+      </Focusable>
+    );
+  };
   const renderCompareBar = () => {
     if (!nx) return null;
     const curCmp = nx.compare ?? 0;
@@ -1576,6 +1690,8 @@ function Content() {
     const hasConflict = allConflicts.length > 0 || launchWarnings.length > 0;
     const srModel: SrModelId = nx?.sr === "cunny_hq" ? "cunny_hq"
       : nx?.sr === "enhance" ? "enhance"
+      : nx?.sr === "qsr_m3x" ? "qsr_m3x"
+      : nx?.sr === "qsr_l3x" ? "qsr_l3x"
       : nx?.sr && nx.sr !== "off" ? "cunny" : "off";
     const srRes: SrResId = (nx?.sr_res && nx.sr_res !== ("auto" as any)) ? nx.sr_res : "game";
     const srSurfCap = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "surf_cap");
@@ -1609,12 +1725,22 @@ function Content() {
         srPillText = `${mName}${tag}`;
         srPillTone = kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED ? "amber" : "green";
       } else if (nx && srModel !== "off") {
-        const srTitle = srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "enhance" ? t("npu_extra.sr.enhance") : srModel === "cunny" ? t("npu_extra.sr.cunny") : "QuickSRNet";
-        const srShort = srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "enhance" ? t("npu_extra.sr.enhance") : srModel === "cunny" ? t("npu_extra.sr.cunny") : "QSR";
+        const srTitle = srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq")
+          : srModel === "enhance" ? t("npu_extra.sr.enhance")
+          : srModel === "qsr_m3x" ? t("npu_extra.sr.qsrM3x")
+          : srModel === "qsr_l3x" ? t("npu_extra.sr.qsrL3x")
+          : srModel === "cunny" ? t("npu_extra.sr.cunny") : "QuickSRNet";
+        const srShort = srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq")
+          : srModel === "enhance" ? t("npu_extra.sr.enhance")
+          : srModel === "qsr_m3x" ? t("npu_extra.sr.qsrM3x")
+          : srModel === "qsr_l3x" ? t("npu_extra.sr.qsrL3x")
+          : srModel === "cunny" ? t("npu_extra.sr.cunny") : "QSR";
         const activeGraphShort = srTel?.graph === "enhance_0ms" ? t("npu_extra.sr.enhance")
           : srTel?.graph === "ewa_jinc2_0ms" ? t("npu_extra.sr.enhance")
           : (srTel?.graph?.startsWith("cunny_8x32_") || srTel?.graph?.startsWith("cunny8x32_")) ? t("npu_extra.sr.cunnyHq")
           : (srTel?.graph?.startsWith("cunny_") || srTel?.graph?.startsWith("cunny4x32_")) ? t("npu_extra.sr.cunny")
+          : (srTel?.graph?.includes("qsr_m3x") || srTel?.graph?.includes("quicksrnet_medium_3x")) ? t("npu_extra.sr.qsrM3x")
+          : (srTel?.graph?.includes("qsr_l3x") || srTel?.graph?.includes("quicksrnet_large_3x")) ? t("npu_extra.sr.qsrL3x")
           : srTel?.graph?.startsWith("qsr_") ? "QSR"
           : srTel?.graph?.startsWith("sesr_") ? "SESR" : srShort;
         if (srNeedsRestart) {
@@ -1963,8 +2089,14 @@ function Content() {
             </Focusable>
           ) : gs.running && srModel !== "off" && srTel?.state === "active" ? (
             <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>
-              ● {t("npu_extra.sr.active")} · {srTel.graph === "enhance_0ms" ? t("npu_extra.sr.enhance") : srTel.graph === "ewa_jinc2_0ms" ? t("npu_extra.sr.enhance") : (srTel.graph?.startsWith("cunny_8x32_") || srTel.graph?.startsWith("cunny8x32_")) ? t("npu_extra.sr.cunnyHq") : (srTel.graph?.startsWith("cunny_") || srTel.graph?.startsWith("cunny4x32_")) ? t("npu_extra.sr.cunny") : srTel.graph?.startsWith("qsr_") ? "QuickSRNet" : srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "enhance" ? t("npu_extra.sr.enhance") : srModel === "cunny" ? t("npu_extra.sr.cunny") : "QuickSRNet"} · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
+              ● {t("npu_extra.sr.active")} · {srTel.graph === "enhance_0ms" ? t("npu_extra.sr.enhance") : srTel.graph === "ewa_jinc2_0ms" ? t("npu_extra.sr.enhance") : (srTel.graph?.startsWith("cunny_8x32_") || srTel.graph?.startsWith("cunny8x32_")) ? t("npu_extra.sr.cunnyHq") : (srTel.graph?.startsWith("cunny_") || srTel.graph?.startsWith("cunny4x32_")) ? t("npu_extra.sr.cunny") : (srTel.graph?.includes("qsr_m3x") || srTel.graph?.includes("quicksrnet_medium_3x")) ? t("npu_extra.sr.qsrM3x") : (srTel.graph?.includes("qsr_l3x") || srTel.graph?.includes("quicksrnet_large_3x")) ? t("npu_extra.sr.qsrL3x") : srTel.graph?.startsWith("qsr_") ? "QuickSRNet" : srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "enhance" ? t("npu_extra.sr.enhance") : srModel === "qsr_m3x" ? t("npu_extra.sr.qsrM3x") : srModel === "qsr_l3x" ? t("npu_extra.sr.qsrL3x") : srModel === "cunny" ? t("npu_extra.sr.cunny") : "QuickSRNet"} · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
             </div>
+          ) : srWaiting ? (
+            (gs.run_secs ?? 0) >= 20 ? (
+              <div style={AMBER_PILL}>{t("npu_extra.sr.waitingNoSwap")}</div>
+            ) : (
+              <div style={HINT_LINE}>{t("npu_extra.sr.waitingInit")}</div>
+            )
           ) : srModel !== "off" ? (
             <div style={HINT_LINE}>
               {t("npu_extra.sr.hint")}
@@ -1977,28 +2109,40 @@ function Content() {
     const renderUniversalSr = (compact: boolean): ReactNode => {
       if (!nx) return null;
       const availModels: SrModelInfo[] = nx.sr_models && nx.sr_models.length > 0
-        ? nx.sr_models.filter((m): m is SrModelInfo => m.id === "enhance" || m.id === "cunny" || m.id === "cunny_hq")
+        ? nx.sr_models.filter((m): m is SrModelInfo => m.id === "enhance" || m.id === "cunny" || m.id === "cunny_hq" || m.id === "qsr_m3x" || m.id === "qsr_l3x")
         : [
             { id: "enhance" as const, name: t("npu_extra.sr.enhance"), tag: t("npu_extra.sr.enhanceTag"), ready: !!nx.sr_layer },
             { id: "cunny" as const, name: t("npu_extra.sr.cunny"), tag: t("npu_extra.sr.cunnyTag"), ready: !!nx.sr_cunny_ready },
             ...(nx.sr_cunny_hq_ready ? [{ id: "cunny_hq" as const, name: t("npu_extra.sr.cunnyHq"), tag: t("npu_extra.sr.cunnyHqTag"), ready: true }] : []),
+            ...(nx.sr_qsr_m3x_ready ? [{ id: "qsr_m3x" as const, name: t("npu_extra.sr.qsrM3x"), tag: t("npu_extra.sr.qsrM3xTag"), ready: true }] : []),
+            ...(nx.sr_qsr_l3x_ready ? [{ id: "qsr_l3x" as const, name: t("npu_extra.sr.qsrL3x"), tag: t("npu_extra.sr.qsrL3xTag"), ready: true }] : []),
           ];
       const modelTiles: { id: SrModelId; name: string; tag: string; ok: boolean }[] = [
         { id: "off", name: t("off_title"), tag: modelTag("off"), ok: true },
         ...availModels.map((m) => ({
           id: m.id as SrModelId,
-          name: m.id === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : m.id === "enhance" ? t("npu_extra.sr.enhance") : m.id === "cunny" ? t("npu_extra.sr.cunny") : m.name,
-          tag: m.id === "enhance" ? t("npu_extra.sr.enhanceTag") : m.id === "cunny" ? t("npu_extra.sr.cunnyTag") : m.id === "cunny_hq" ? t("npu_extra.sr.cunnyHqTag") : m.tag,
+          name: m.id === "cunny_hq" ? t("npu_extra.sr.cunnyHq")
+            : m.id === "enhance" ? t("npu_extra.sr.enhance")
+            : m.id === "qsr_m3x" ? t("npu_extra.sr.qsrM3x")
+            : m.id === "qsr_l3x" ? t("npu_extra.sr.qsrL3x")
+            : m.id === "cunny" ? t("npu_extra.sr.cunny") : m.name,
+          tag: m.id === "enhance" ? t("npu_extra.sr.enhanceTag")
+            : m.id === "cunny" ? t("npu_extra.sr.cunnyTag")
+            : m.id === "cunny_hq" ? t("npu_extra.sr.cunnyHqTag")
+            : m.id === "qsr_m3x" ? t("npu_extra.sr.qsrM3xTag")
+            : m.id === "qsr_l3x" ? t("npu_extra.sr.qsrL3xTag") : m.tag,
           ok: m.ready,
         })),
       ];
       const sharpLevels: readonly number[] = [0, 1, 2, 3];
       const deblockLevels: readonly number[] = [0, 1, 2, 3, 4];
       const curInRes: SrInResId = nx.sr_in_res ?? "auto";
+      const is3xSelected = srModel === "qsr_m3x" || srModel === "qsr_l3x";
       const inResOpts: readonly { id: SrInResId; label: string }[] = [
         { id: "auto", label: t("pic.auto") },
+        ...(is3xSelected ? [{ id: "360p" as const, label: "360p (3×)" }] : []),
         ...quickInResOpts,
-        ...(curInRes !== "auto" && !quickInResOpts.some((o) => o.id === curInRes)
+        ...(curInRes !== "auto" && !(is3xSelected && curInRes === "360p") && !quickInResOpts.some((o) => o.id === curInRes)
           ? [{ id: curInRes, label: curInRes }]
           : []),
       ];
@@ -2107,6 +2251,7 @@ function Content() {
             </Focusable>
           )}
           {srModel !== "off" && renderCompareBar()}
+          {!compact && renderVrsControl()}
           {renderUniversalSrStatus()}
         </Focusable>
       );
@@ -2349,7 +2494,7 @@ function Content() {
         { id: "sharpest", title: t("npu_extra.sr.quality"), tag: offered.get("fsr4") ? "FSR 4" : t("pic.auto") },
         { id: "custom", title: t("npu_extra.intent.custom"), tag: t("npu_extra.intent.customTag") },
       ];
-      const builtinIsCustom = (s3?.live?.fastgrid ?? 0) !== 0 || s3?.live?.npuexact === 0 || s3?.live?.npu === 0;
+      const builtinIsCustom = (s3?.live?.fastgrid ?? 0) !== 0 || (s3?.live?.drs_target_fps ?? 0) !== 0 || s3?.live?.npuexact === 0 || s3?.live?.npu === 0 || (nx?.vrs_mode ?? "off") !== "off";
       const activeSrProfile: SrProfileId = srCustomOpen
         ? "custom"
         : (model === "off" && srModel === "off")
@@ -2487,6 +2632,54 @@ function Content() {
                   </Focusable>
                 );
               })()}
+              {model !== "off" && !s3?.static_fsr2 && (() => {
+                const curDrs = s3?.live?.drs_target_fps ?? 0;
+                const drsOpts: readonly number[] = [0, 30, 40, 45, 60];
+                const drsLog = gs.running ? s3?.log?.auto_drs : null;
+                let drsStatusText = curDrs > 0 ? `${curDrs} FPS` : t("npu_extra.sr.sharp.0");
+                let drsStatusColor = curDrs > 0 ? "#7dd3fc" : "#94a3b8";
+                if (curDrs > 0 && drsLog) {
+                  if (drsLog.state === "active") {
+                    drsStatusText = typeof drsLog.fps === "number" && drsLog.fps > 0
+                      ? t("drs.statusActiveFps", { fps: Math.round(drsLog.fps) })
+                      : t("drs.statusActive", { target: drsLog.target_fps ?? curDrs });
+                    drsStatusColor = "#6ee7b7";
+                  } else if (drsLog.state === "armed") {
+                    drsStatusText = t("drs.statusArmed");
+                    drsStatusColor = "#7dd3fc";
+                  } else if (drsLog.state === "game_static") {
+                    drsStatusText = t("drs.statusStatic");
+                    drsStatusColor = "#fcd34d";
+                  }
+                }
+                return (
+                  <Focusable style={{ display: "flex", flexDirection: "column", gap: 4, paddingTop: 4 }} flow-children="column">
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
+                      <span style={SECTION_LABEL}>{t("drs.label")}</span>
+                      <span style={{ fontSize: 10.5, color: drsStatusColor, fontWeight: curDrs > 0 ? 600 : 400, ...ELLIPSIS }}>
+                        {drsStatusText}
+                      </span>
+                    </div>
+                    <Focusable style={{ display: "flex", gap: 3 }} flow-children="row">
+                      {drsOpts.map((fps) => {
+                        const lit = curDrs === fps;
+                        return (
+                          <VelaBtn key={fps} variant="tile" active={lit} busy={busy}
+                            onClick={() => !lit && pickDrsTargetFps(fps)}
+                            style={{ flex: fps === 0 ? 1.25 : 1, padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600, ...ELLIPSIS }}>
+                            {fps === 0 ? t("npu_extra.sr.sharp.0") : String(fps)}
+                          </VelaBtn>
+                        );
+                      })}
+                    </Focusable>
+                    <div style={HINT_LINE}>{t("drs.hint")}</div>
+                    {curDrs > 0 && drsLog?.state === "game_static" && (
+                      <div style={AMBER_PILL}>{t("drs.statusStaticNote")}</div>
+                    )}
+                  </Focusable>
+                );
+              })()}
+              {renderVrsControl()}
               {foot}
               {renderConflicts(launchWarnings)}
               {model === "off" && nx && !blocked && (nx.sr_layer || nx.sr !== "off") && renderUniversalSr(true)}
@@ -2628,6 +2821,21 @@ function Content() {
     const curOverlay = nx.fg_overlay ?? 0;
     const curLatency: FgLatencyId = nx.fg_latency === "zerolag" ? "zerolag" : nx.fg_latency === "buffered" ? "buffered" : "microlag";
     const curQual: FgQualityId = nx.fg_quality === "fast" ? "fast" : nx.fg_quality === "ultra" ? "ultra" : "quality";
+    const curEngine: FgEngineId = nx.fg_engine === "npu" || nx.fg_engine === "qcom_bm" || nx.fg_engine === "qcom_hybrid" ? nx.fg_engine : "auto";
+    const fgEngineSupported = typeof nx.fg_engine_supported === "boolean"
+      ? nx.fg_engine_supported
+      : ["SM8550", "SM8650", "SM8750", "SM8850", "Q7790"].includes(String(gs.device?.soc ?? "").toUpperCase());
+    const engineOpts: readonly { id: FgEngineId; title: string; note: string }[] = [
+      { id: "auto", title: t("npu_extra.fg.engineAuto"), note: t("npu_extra.fg.engineAutoNote") },
+      { id: "npu", title: t("npu_extra.fg.engineNpu"), note: t("npu_extra.fg.engineNpuNote") },
+      { id: "qcom_bm", title: t("npu_extra.fg.engineQcomBm"), note: t("npu_extra.fg.engineQcomBmNote") },
+      { id: "qcom_hybrid", title: t("npu_extra.fg.engineQcomHybrid"), note: t("npu_extra.fg.engineQcomHybridNote") },
+    ];
+    const resolvedEngineLabel = nx.fg_engine_resolved === "qcom_bm"
+      ? t("npu_extra.fg.engineQcomBm")
+      : nx.fg_engine_resolved === "qcom_hybrid"
+        ? t("npu_extra.fg.engineQcomHybrid")
+        : t("npu_extra.fg.engineNpu");
     const capOpts: readonly number[] = [0, 30, 36, 40, 45, 60];
     const targetFpsOpts: readonly number[] = [0, 60, 90, 120, 144];
     const showUltra = !!(nx.fg_ultra_ready || curQual === "ultra");
@@ -2802,6 +3010,36 @@ function Content() {
                       </div>
                       <div style={{ fontSize: 10, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 2, lineHeight: 1.25 }}>
                         {q.note}
+                      </div>
+                    </VelaBtn>
+                  );
+                })}
+              </Focusable>
+            ))}
+          </Focusable>
+        )}
+        {nx.fg && fgEngineSupported && (
+          <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
+              <span style={SECTION_LABEL}>{t("npu_extra.fg.engineLabel")}</span>
+              <span style={{ fontSize: 10.5, color: "#7dd3fc" }}>
+                {curEngine === "auto" ? `${t("npu_extra.fg.engineAuto")} · ${resolvedEngineLabel}` : t("npu_extra.sr.sharpLive")}
+              </span>
+            </div>
+            {chunkPairs(engineOpts).map((pair, idx) => (
+              <Focusable key={idx} style={{ display: "flex", gap: 6 }} flow-children="row">
+                {pair.map((eng) => {
+                  const lit = curEngine === eng.id;
+                  return (
+                    <VelaBtn key={eng.id} variant="tile" active={lit} busy={busy}
+                      onClick={() => !lit && updateNpuWaves({ fgEngine: eng.id })}
+                      style={{ padding: "7px 9px" }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                        <span style={{ fontSize: 12, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{eng.title}</span>
+                        {lit && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
+                      </div>
+                      <div style={{ fontSize: 9.5, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 2, lineHeight: 1.25 }}>
+                        {eng.note}
                       </div>
                     </VelaBtn>
                   );
@@ -3034,6 +3272,7 @@ function Content() {
               </Focusable>
               <div style={{ fontSize: 10, color: "#94a3b8", lineHeight: 1.3 }}>{t("npu_extra.fg.depthGuideHint")}</div>
             </Focusable>
+            {renderVrsControl()}
             {renderCompareBar()}
           </Focusable>
         )}

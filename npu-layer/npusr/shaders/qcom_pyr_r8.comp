@@ -1,0 +1,73 @@
+#version 450
+// Vela Breakthrough 3: Single-Pass Wave128 R16F L0 -> 4-Level R8_UNORM Pyramid (SAMPLE_BLOCK_MATCH_BIT_QCOM)
+// Feeds T-NPUSR hardware textureBlockMatchSADQCOM optical flow (~0.03 ms at 480x270!).
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform mediump sampler2D uLumaIn;   // R16F L0 (<=480x300)
+layout(set = 0, binding = 1, r8) writeonly uniform image2D uPyr0; // L0 (W0 x H0)
+layout(set = 0, binding = 2, r8) writeonly uniform image2D uPyr1; // L1 (W0/2 x H0/2)
+layout(set = 0, binding = 3, r8) writeonly uniform image2D uPyr2; // L2 (W0/4 x H0/4)
+layout(set = 0, binding = 4, r8) writeonly uniform image2D uPyr3; // L3 (W0/8 x H0/8)
+
+layout(push_constant) uniform PC {
+    int w0;
+    int h0;
+    float invW0;
+    float invH0;
+} pc;
+
+shared float16_t sL0[8][16]; // 256 B
+shared float16_t sL1[4][8];  //  64 B
+shared float16_t sL2[2][4];  //  16 B (total = 336 B LDS!)
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    ivec2 c0 = clamp(gid, ivec2(0), ivec2(max(pc.w0 - 1, 0), max(pc.h0 - 1, 0)));
+    float16_t v0 = clamp(float16_t(texelFetch(uLumaIn, c0, 0).r), float16_t(0.0), float16_t(1.0));
+    sL0[ly][lx] = v0;
+    if (gid.x < pc.w0 && gid.y < pc.h0) {
+        imageStore(uPyr0, gid, vec4(float(v0), 0.0, 0.0, 1.0));
+    }
+    barrier();
+
+    int w1 = (pc.w0 + 1) >> 1;
+    int h1 = (pc.h0 + 1) >> 1;
+    if (lx < 8 && ly < 4) {
+        float16_t v1 = (sL0[ly * 2][lx * 2] + sL0[ly * 2][lx * 2 + 1] +
+                        sL0[ly * 2 + 1][lx * 2] + sL0[ly * 2 + 1][lx * 2 + 1]) * float16_t(0.25);
+        sL1[ly][lx] = v1;
+        ivec2 g1 = ivec2(gl_WorkGroupID.xy) * ivec2(8, 4) + ivec2(lx, ly);
+        if (g1.x < w1 && g1.y < h1) {
+            imageStore(uPyr1, g1, vec4(float(v1), 0.0, 0.0, 1.0));
+        }
+    }
+    barrier();
+
+    int w2 = (w1 + 1) >> 1;
+    int h2 = (h1 + 1) >> 1;
+    if (lx < 4 && ly < 2) {
+        float16_t v2 = (sL1[ly * 2][lx * 2] + sL1[ly * 2][lx * 2 + 1] +
+                        sL1[ly * 2 + 1][lx * 2] + sL1[ly * 2 + 1][lx * 2 + 1]) * float16_t(0.25);
+        sL2[ly][lx] = v2;
+        ivec2 g2 = ivec2(gl_WorkGroupID.xy) * ivec2(4, 2) + ivec2(lx, ly);
+        if (g2.x < w2 && g2.y < h2) {
+            imageStore(uPyr2, g2, vec4(float(v2), 0.0, 0.0, 1.0));
+        }
+    }
+    barrier();
+
+    int w3 = (w2 + 1) >> 1;
+    int h3 = (h2 + 1) >> 1;
+    if (lx < 2 && ly < 1) {
+        float16_t v3 = (sL2[0][lx * 2] + sL2[0][lx * 2 + 1] +
+                        sL2[1][lx * 2] + sL2[1][lx * 2 + 1]) * float16_t(0.25);
+        ivec2 g3 = ivec2(gl_WorkGroupID.xy) * ivec2(2, 1) + ivec2(lx, 0);
+        if (g3.x < w3 && g3.y < h3) {
+            imageStore(uPyr3, g3, vec4(float(v3), 0.0, 0.0, 1.0));
+        }
+    }
+}

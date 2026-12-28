@@ -1,0 +1,160 @@
+#version 450
+// Vela Breakthrough 3: VK_QCOM_image_processing Hardware Block-Match Optical Flow for T-NPUSR
+// Replaces 5-level LK-HS pyramid (10 dispatches, 0.45-3.0 ms GPU) with 3-4 tiny hardware SAD dispatches (~0.15 ms)!
+// Sign convention matches T-NPUSR flow_lk_iter.comp: mv in normalized UV such that I_prev(uv + mv) ~= I_cur(uv).
+#extension GL_QCOM_image_processing : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uCurPyr;    // QCOM BM sampler (unnormalizedCoordinates=TRUE)
+layout(set = 0, binding = 1) uniform sampler2D uPrevPyr;   // QCOM BM sampler (unnormalizedCoordinates=TRUE)
+layout(set = 0, binding = 2) uniform sampler2D uPrevFlow;  // Coarser level RG16F (linear normalized sampler)
+layout(set = 0, binding = 3, rg16f) writeonly uniform image2D uFlowOut;
+
+layout(push_constant) uniform PC {
+    int w;
+    int h;
+    int levelMode; // 0: coarse L3 (no uPrevFlow prior, optional global seed), 1: refine mid, 2: final + subpix + median5
+    int blockSz;   // e.g. 6 or 8
+    float seedUvX; // optional global MV prior from npufg ClockworkShm (0 when none)
+    float seedUvY;
+} pc;
+
+// 720 B LDS for fused 5-tap cross median on final levelMode == 2
+shared f16vec2 sMv[10][18];
+
+uvec2 clampBlk(ivec2 c, int halfBlk, ivec2 maxO) {
+    return uvec2(clamp(c - ivec2(halfBlk), ivec2(0), maxO));
+}
+
+float evalSad(uvec2 pCur, ivec2 cPrev, int halfBlk, ivec2 maxO, uvec2 blk) {
+    return textureBlockMatchSADQCOM(uCurPyr, pCur, uPrevPyr, clampBlk(cPrev, halfBlk, maxO), blk).r;
+}
+
+float subpix(float sM, float sC, float sP) {
+    float den = 2.0 * (sM + sP - 2.0 * sC);
+    if (den <= 1e-4) return 0.0;
+    return clamp((sM - sP) / den, -0.5, 0.5);
+}
+
+f16vec2 median5h(f16vec2 a, f16vec2 b, f16vec2 c, f16vec2 d, f16vec2 e) {
+    f16vec2 t;
+    t = min(a, b); b = max(a, b); a = t;
+    t = min(c, d); d = max(c, d); c = t;
+    a = max(a, c);
+    d = min(b, d);
+    return max(min(a, d), min(max(a, d), e));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    bool inBounds = (gid.x < pc.w && gid.y < pc.h);
+    ivec2 c = clamp(gid, ivec2(0), ivec2(max(pc.w - 1, 0), max(pc.h - 1, 0)));
+
+    uvec2 blk = uvec2(uint(max(pc.blockSz, 4)));
+    int halfBlk = pc.blockSz >> 1;
+    ivec2 maxO = max(ivec2(pc.w - pc.blockSz, pc.h - pc.blockSz), ivec2(0));
+    uvec2 pCur = clampBlk(c, halfBlk, maxO);
+    vec2 sz = vec2(float(max(pc.w, 1)), float(max(pc.h, 1)));
+    vec2 invSz = 1.0 / sz;
+
+    ivec2 best = ivec2(0);
+    float bestS = evalSad(pCur, c, halfBlk, maxO, blk);
+
+    if (pc.levelMode == 0) {
+        // Optional global MV prior from npufg (if stacked!)
+        ivec2 gSeed = ivec2(round(vec2(pc.seedUvX, pc.seedUvY) * sz));
+        if (gSeed != ivec2(0)) {
+            float sg = evalSad(pCur, c + gSeed, halfBlk, maxO, blk);
+            if (sg + 0.03 < bestS) { bestS = sg; best = gSeed; }
+        }
+        // Step-2 coarse grid in [-6..+6] -> at L3 (1/8 of 480p = 1/32 of 1080p) covers +/-192 full-res px!
+        for (int dy = -6; dy <= 6; dy += 2) {
+            for (int dx = -6; dx <= 6; dx += 2) {
+                if (dx == 0 && dy == 0) continue;
+                ivec2 d = ivec2(dx, dy);
+                float s = evalSad(pCur, c + d, halfBlk, maxO, blk);
+                if (s + 0.02 < bestS) { bestS = s; best = d; }
+            }
+        }
+    } else {
+        // Upsample coarser level + 4 spatial neighbors + zero MV
+        vec2 uv = (vec2(c) + 0.5) * invSz;
+        vec2 duv = invSz * 2.0;
+        vec2 c0 = textureLod(uPrevFlow, uv, 0.0).rg;
+        vec2 c1 = textureLod(uPrevFlow, clamp(uv - vec2(duv.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).rg;
+        vec2 c2 = textureLod(uPrevFlow, clamp(uv + vec2(duv.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).rg;
+        vec2 c3 = textureLod(uPrevFlow, clamp(uv - vec2(0.0, duv.y), vec2(0.0), vec2(1.0)), 0.0).rg;
+        vec2 c4 = textureLod(uPrevFlow, clamp(uv + vec2(0.0, duv.y), vec2(0.0), vec2(1.0)), 0.0).rg;
+        vec2 cands[5] = vec2[5](c0, c1, c2, c3, c4);
+        for (int i = 0; i < 5; i++) {
+            ivec2 d = ivec2(round(cands[i] * sz));
+            if (d == best) continue;
+            float s = evalSad(pCur, c + d, halfBlk, maxO, blk);
+            if (s + 0.02 < bestS) { bestS = s; best = d; }
+        }
+        // Step-2 cross refinement
+        ivec2 cur2 = best;
+        const ivec2 kC2[4] = ivec2[4](ivec2(-2, 0), ivec2(2, 0), ivec2(0, -2), ivec2(0, 2));
+        for (int i = 0; i < 4; i++) {
+            ivec2 d = cur2 + kC2[i];
+            float s = evalSad(pCur, c + d, halfBlk, maxO, blk);
+            if (s < bestS) { bestS = s; best = d; }
+        }
+    }
+
+    // Step-1 cross refinement + parabolic sub-pixel peak
+    ivec2 cur1 = best;
+    float sL = evalSad(pCur, c + cur1 + ivec2(-1,  0), halfBlk, maxO, blk);
+    float sR = evalSad(pCur, c + cur1 + ivec2( 1,  0), halfBlk, maxO, blk);
+    float sU = evalSad(pCur, c + cur1 + ivec2( 0, -1), halfBlk, maxO, blk);
+    float sD = evalSad(pCur, c + cur1 + ivec2( 0,  1), halfBlk, maxO, blk);
+    bool moved = false;
+    if (sL < bestS) { bestS = sL; best = cur1 + ivec2(-1,  0); moved = true; }
+    if (sR < bestS) { bestS = sR; best = cur1 + ivec2( 1,  0); moved = true; }
+    if (sU < bestS) { bestS = sU; best = cur1 + ivec2( 0, -1); moved = true; }
+    if (sD < bestS) { bestS = sD; best = cur1 + ivec2( 0,  1); moved = true; }
+
+    vec2 sub = vec2(0.0);
+    if (pc.levelMode == 2) {
+        if (moved) {
+            sL = evalSad(pCur, c + best + ivec2(-1,  0), halfBlk, maxO, blk);
+            sR = evalSad(pCur, c + best + ivec2( 1,  0), halfBlk, maxO, blk);
+            sU = evalSad(pCur, c + best + ivec2( 0, -1), halfBlk, maxO, blk);
+            sD = evalSad(pCur, c + best + ivec2( 0,  1), halfBlk, maxO, blk);
+        }
+        sub = vec2(subpix(sL, bestS, sR), subpix(sU, bestS, sD));
+    }
+
+    vec2 mvPx = vec2(best) + sub;
+    // Soft C1 deadzone matching flow_lk_iter.comp Q2 polish
+    float mvLen = length(mvPx);
+    mvPx *= smoothstep(0.04, 0.14, mvLen);
+    vec2 mvUv = clamp(mvPx * invSz, vec2(-0.35), vec2(0.35));
+
+    if (pc.levelMode != 2) {
+        if (inBounds) imageStore(uFlowOut, gid, vec4(mvUv, 0.0, 0.0));
+        return;
+    }
+
+    // Fused 5-tap cross median in 720 B LDS on final level
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    sMv[ly + 1][lx + 1] = f16vec2(mvUv);
+    if (lx == 0)  sMv[ly + 1][0]  = f16vec2(mvUv);
+    if (lx == 15) sMv[ly + 1][17] = f16vec2(mvUv);
+    if (ly == 0)  sMv[0][lx + 1]  = f16vec2(mvUv);
+    if (ly == 7)  sMv[9][lx + 1]  = f16vec2(mvUv);
+    barrier();
+
+    if (!inBounds) return;
+    f16vec2 mf = median5h(
+        sMv[ly + 1][lx + 1],
+        sMv[ly + 1][lx],
+        sMv[ly + 1][lx + 2],
+        sMv[ly][lx + 1],
+        sMv[ly + 2][lx + 1]
+    );
+    imageStore(uFlowOut, gid, vec4(vec2(mf), 0.0, 0.0));
+}

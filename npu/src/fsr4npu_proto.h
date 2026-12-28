@@ -22,7 +22,8 @@
  *
  *  client                                   fsr4npud
  *  HELLO                         ------->   (checks SO_PEERCRED uid)
- *                                <-------   INFO   ntensors, bytes[] per tensor (t[0] = input, t[1..] = outputs), graph name
+ *                                <-------   INFO   ntensors, bytes[] per tensor (t[0] = combined input region, t[1..] = outputs), graph name
+ *                                                  v[0] = backend, v[1] = nIn (1..4; 0 from old daemons means 1), v[2..5] = per-input byte sizes (64B-aligned inside t[0])
  *  SETUP  fds=[buf fds.., kick efd, done efd]   t[i] = {fd_idx, off, bytes}; flags F_EFD when the last 2 fds are eventfds
  *     or ALLOC fds=[kick efd, done efd]  daemon allocates ONE buffer (in @0, outs at NB multiples), returns its fd
  *                                <-------   SETUP_OK (ALLOC: fds=[buffer fd], t[] = layout, total) | ERROR status

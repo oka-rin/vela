@@ -1,0 +1,216 @@
+#version 450
+// Vela Breakthrough 4: Vela-VRS Content-Adaptive + HUD-Protected Dynamic Attachment VRS Generator
+// Generates ceil(W/8) x ceil(H/8) VK_FORMAT_R8_UINT Shading Rate Image (240x135 = 32 KB at 1080p, ~0.12 ms GPU!)
+// Vulkan VK_KHR_fragment_shading_rate R8_UINT bit encoding:
+//   bits[0..1] = log2(height), bits[2..3] = log2(width)
+//   0u = 1x1, 1u = 1x2, 4u = 2x1, 5u = 2x2, 6u = 2x4, 9u = 4x2, 10u = 4x4
+// Features:
+//   - HUD Double-Lock: BlindHUD/hudMask + 1-tile 3x3 LDS safety halo + built-in static high-contrast UI detector
+//     (works even when FrameGen / BlindHUD is OFF!) strictly locks all HUD/text/crosshair tiles to 1x1 (0u)!
+//   - Modes: 0=off (1x1), 1=balanced (1x1 edges/HUD, alternating temporal checkerboard 1x2/2x1 mid, 2x2 flat/fast),
+//            2=performance (adds 4x2 on very flat/sky/high-motion tiles when supported by hardware!)
+//   - Optional external NPU saliency map slot (binding 4).
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform mediump sampler2D uCurColor;   // Frame N-1 color
+layout(set = 0, binding = 1) uniform mediump sampler2D uPrevColor;  // Frame N-2 color (temporal diff / static UI lock)
+layout(set = 0, binding = 2) uniform mediump sampler2D uFlowTex;    // Optional motion field (RGBA16F or RG16F)
+layout(set = 0, binding = 3) uniform mediump sampler2D uHudMask;    // BlindHUD state or hudMask (or dummy zero)
+layout(set = 0, binding = 4) uniform mediump sampler2D uSaliency;   // Optional external NPU saliency map (or dummy zero)
+layout(set = 0, binding = 5, r8ui) writeonly uniform uimage2D uSriOut;
+
+layout(push_constant) uniform PC {
+    int sriW;              // ceil(W / texelW), e.g. 240
+    int sriH;              // ceil(H / texelH), e.g. 135
+    int mode;              // 0=off, 1=balanced, 2=performance
+    int flags;             // bit0=hasPrev, bit1=hasFlow, bit2=hasHudMask, bit3=hasSaliency, bit4=isHdrFloat, bit5=frameParity, bit6=flowIsBidir
+    uint supportedRates;   // bitmask: bit0=1x1, bit1=1x2, bit2=2x1, bit3=2x2, bit4=4x2, bit5=2x4, bit6=4x4
+    float invSriW;
+    float invSriH;
+    float texScalePx;      // e.g. 1920.0 (to scale UV flow into pixel speed)
+} pc;
+
+// 180 B LDS for 1-tile 3x3 HUD / static-UI safety halo dilation
+shared uint sHudLock[10][18];
+
+const f16vec3 kLuma = f16vec3(float16_t(0.299), float16_t(0.587), float16_t(0.114));
+
+f16vec3 toPercept(f16vec3 c, bool isHdr) {
+    if (isHdr) {
+        vec3 p = clamp(vec3(c), vec3(0.0), vec3(32768.0));
+        return f16vec3(p * inversesqrt(max(p * (vec3(1.0) + p), vec3(1e-12))));
+    }
+    return clamp(c, f16vec3(0.0), f16vec3(1.0));
+}
+
+uint encodeIfSupported(uint wantCode, uint mask) {
+    // 0u=1x1(bit0), 1u=1x2(bit1), 4u=2x1(bit2), 5u=2x2(bit3), 9u=4x2(bit4), 6u=2x4(bit5), 10u=4x4(bit6)
+    if (wantCode == 9u) {
+        if ((mask & 16u) != 0u) return 9u;
+        wantCode = 5u;
+    }
+    if (wantCode == 5u) {
+        if ((mask & 8u) != 0u) return 5u;
+        wantCode = 1u;
+    }
+    if (wantCode == 1u) return ((mask & 2u) != 0u) ? 1u : (((mask & 4u) != 0u) ? 4u : 0u);
+    if (wantCode == 4u) return ((mask & 4u) != 0u) ? 4u : (((mask & 2u) != 0u) ? 1u : 0u);
+    return 0u;
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    bool inBounds = (gid.x < pc.sriW && gid.y < pc.sriH);
+
+    if (pc.mode <= 0) {
+        if (inBounds) imageStore(uSriOut, gid, uvec4(0u));
+        return;
+    }
+
+    bool hasPrev     = (pc.flags & 1)  != 0;
+    bool hasFlow     = (pc.flags & 2)  != 0;
+    bool hasHudMask  = (pc.flags & 4)  != 0;
+    bool hasSaliency = (pc.flags & 8)  != 0;
+    bool isHdr       = (pc.flags & 16) != 0;
+    int  framePar    = (pc.flags & 32) != 0 ? 1 : 0;
+    bool flowBidir   = (pc.flags & 64) != 0;
+
+    ivec2 cg = clamp(gid, ivec2(0), ivec2(max(pc.sriW - 1, 0), max(pc.sriH - 1, 0)));
+    vec2 tileSz = vec2(pc.invSriW, pc.invSriH);
+    vec2 uvC = (vec2(cg) + 0.5) * tileSz;
+    vec2 q = tileSz * 0.25;
+
+    // Sample 4 quadrants of the 8x8 tile (hardware bilinear averages each 2x2 sub-block)
+    f16vec3 c00 = toPercept(f16vec3(textureLod(uCurColor, uvC + vec2(-q.x, -q.y), 0.0).rgb), isHdr);
+    f16vec3 c10 = toPercept(f16vec3(textureLod(uCurColor, uvC + vec2( q.x, -q.y), 0.0).rgb), isHdr);
+    f16vec3 c01 = toPercept(f16vec3(textureLod(uCurColor, uvC + vec2(-q.x,  q.y), 0.0).rgb), isHdr);
+    f16vec3 c11 = toPercept(f16vec3(textureLod(uCurColor, uvC + vec2( q.x,  q.y), 0.0).rgb), isHdr);
+
+    float16_t y00 = dot(c00, kLuma);
+    float16_t y10 = dot(c10, kLuma);
+    float16_t y01 = dot(c01, kLuma);
+    float16_t y11 = dot(c11, kLuma);
+
+    // Directional gradients + total luma/chroma variance inside the 8x8 tile
+    float16_t gx = max(abs(y10 - y00), abs(y11 - y01));
+    float16_t gy = max(abs(y01 - y00), abs(y11 - y10));
+    float16_t yMin = min(min(y00, y10), min(y01, y11));
+    float16_t yMax = max(max(y00, y10), max(y01, y11));
+    float16_t yRange = yMax - yMin;
+    f16vec3 cMin = min(min(c00, c10), min(c01, c11));
+    f16vec3 cMax = max(max(c00, c10), max(c01, c11));
+    f16vec3 cSpan = cMax - cMin;
+    float16_t detail = max(yRange, max(cSpan.r, max(cSpan.g, cSpan.b)) * float16_t(0.75));
+
+    // Temporal change & motion magnitude
+    float16_t tempDiff = float16_t(0.0);
+    if (hasPrev) {
+        f16vec3 p00 = toPercept(f16vec3(textureLod(uPrevColor, uvC + vec2(-q.x, -q.y), 0.0).rgb), isHdr);
+        f16vec3 p11 = toPercept(f16vec3(textureLod(uPrevColor, uvC + vec2( q.x,  q.y), 0.0).rgb), isHdr);
+        f16vec3 d0 = abs(c00 - p00);
+        f16vec3 d1 = abs(c11 - p11);
+        tempDiff = max(max(d0.r, max(d0.g, d0.b)), max(d1.r, max(d1.g, d1.b)));
+    }
+
+    float mvPx = 0.0;
+    if (hasFlow) {
+        vec4 fl = textureLod(uFlowTex, uvC, 0.0);
+        vec2 v = flowBidir ? (fl.zw - fl.xy) : fl.xy;
+        mvPx = length(v) * pc.texScalePx;
+    } else if (hasPrev) {
+        // Proxy motion estimate when no flow texture is active
+        mvPx = float(tempDiff) * 32.0;
+    }
+
+    // HUD Double-Lock (1: explicit Vela BlindHUD/hudMask, 2: static high-contrast UI/text fallback!)
+    uint hudLock = 0u;
+    if (hasHudMask) {
+        vec4 hC = textureLod(uHudMask, uvC, 0.0);
+        vec4 h0 = textureLod(uHudMask, uvC + vec2(-q.x, -q.y), 0.0);
+        vec4 h1 = textureLod(uHudMask, uvC + vec2( q.x,  q.y), 0.0);
+        float hMax = max(max(hC.r, hC.a), max(max(h0.r, h0.a), max(h1.r, h1.a)));
+        if (hMax > 0.12) hudLock = 1u;
+    }
+    // Built-in static high-contrast HUD/crosshair/subtitle detector (protects UI even when FG is OFF!)
+    if (hasPrev && tempDiff < float16_t(0.015) && detail > float16_t(0.14)) {
+        hudLock = 1u;
+    }
+    // Center reticle safety zone (1x1 lock around center crosshair 3x3 tiles)
+    if (abs(cg.x * 2 - pc.sriW) <= 4 && abs(cg.y * 2 - pc.sriH) <= 4 && detail > float16_t(0.08)) {
+        hudLock = 1u;
+    }
+
+    // Optional external NPU saliency map (high saliency -> 1x1 lock; low saliency -> relax threshold)
+    float16_t sal = float16_t(0.5);
+    if (hasSaliency) {
+        sal = float16_t(textureLod(uSaliency, uvC, 0.0).r);
+        if (sal > float16_t(0.75)) hudLock = 1u;
+    }
+
+    // 1-tile 3x3 HUD safety halo dilation in 180 B LDS
+    sHudLock[ly + 1][lx + 1] = hudLock;
+    if (lx == 0)  sHudLock[ly + 1][0]  = hudLock;
+    if (lx == 15) sHudLock[ly + 1][17] = hudLock;
+    if (ly == 0)  sHudLock[0][lx + 1]  = hudLock;
+    if (ly == 7)  sHudLock[9][lx + 1]  = hudLock;
+    if (lx == 0  && ly == 0) sHudLock[0][0]   = hudLock;
+    if (lx == 15 && ly == 0) sHudLock[0][17]  = hudLock;
+    if (lx == 0  && ly == 7) sHudLock[9][0]   = hudLock;
+    if (lx == 15 && ly == 7) sHudLock[9][17]  = hudLock;
+    barrier();
+
+    if (!inBounds) return;
+
+    uint haloLock = sHudLock[ly + 1][lx + 1] |
+                    sHudLock[ly + 1][lx]     | sHudLock[ly + 1][lx + 2] |
+                    sHudLock[ly][lx + 1]     | sHudLock[ly + 2][lx + 1] |
+                    sHudLock[ly][lx]         | sHudLock[ly][lx + 2]     |
+                    sHudLock[ly + 2][lx]     | sHudLock[ly + 2][lx + 2];
+
+    if (haloLock != 0u) {
+        imageStore(uSriOut, gid, uvec4(0u)); // Hard-locked 1x1!
+        return;
+    }
+
+    // Saliency modulation (0.75x detail weight in peripheral/low-saliency regions)
+    float16_t effDetail = hasSaliency ? (detail * (float16_t(0.70) + float16_t(0.60) * sal)) : detail;
+    uint cbRate = (((gid.x ^ gid.y ^ framePar) & 1) != 0) ? 1u : 4u; // Temporal checkerboard 1x2 / 2x1
+    uint wantCode = 0u;
+
+    if (pc.mode == 1) {
+        // Balanced: 1x1 sharp detail, 1x2/2x1 directional or temporal checkerboard mid-detail, 2x2 flat/fast-motion
+        if (effDetail > float16_t(0.12) && mvPx < 18.0) {
+            wantCode = 0u; // 1x1
+        } else if (effDetail < float16_t(0.045) || mvPx > 14.0) {
+            wantCode = 5u; // 2x2
+        } else if (gx > gy * float16_t(1.75)) {
+            wantCode = 1u; // Vertical edge -> keep full X, coarse Y (1x2)
+        } else if (gy > gx * float16_t(1.75)) {
+            wantCode = 4u; // Horizontal edge -> coarse X, keep full Y (2x1)
+        } else {
+            wantCode = cbRate; // Alternating 1x2 / 2x1 temporal checkerboard
+        }
+    } else {
+        // Performance (mode >= 2): adds 4x2 on very flat/sky/high-motion tiles
+        if (effDetail > float16_t(0.16) && mvPx < 22.0) {
+            wantCode = 0u; // 1x1
+        } else if (effDetail < float16_t(0.025) || mvPx > 24.0) {
+            wantCode = 9u; // 4x2 (falls back to 2x2 if unsupported)
+        } else if (effDetail < float16_t(0.070) || mvPx > 12.0) {
+            wantCode = 5u; // 2x2
+        } else if (gx > gy * float16_t(1.75)) {
+            wantCode = 1u; // 1x2
+        } else if (gy > gx * float16_t(1.75)) {
+            wantCode = 4u; // 2x1
+        } else {
+            wantCode = cbRate;
+        }
+    }
+
+    uint outCode = encodeIfSupported(wantCode, pc.supportedRates);
+    imageStore(uSriOut, gid, uvec4(outCode));
+}

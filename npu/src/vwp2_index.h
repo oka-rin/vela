@@ -23,7 +23,10 @@ struct Vwp2EntryInfo {
   uint32_t defaultP = 0;
   uint32_t numSubgraphs = 1;
   uint32_t nt = 0;
+  uint32_t nIn = 1;
   uint64_t bytes[8] = {};
+  uint64_t inBytes[4] = {};
+  uint64_t inRelOff[4] = {};
   uint64_t cacheTag = 0;
 };
 
@@ -247,12 +250,20 @@ inline bool scanVwp2File(const std::string& path, std::vector<Vwp2EntryInfo>& ou
       }
     }
 
-    if (ins.size() != 1u || outs.empty() || 1u + outs.size() > 8u) {
+    if (ins.empty() || ins.size() > 4u || outs.empty() || 1u + outs.size() > 8u) {
       std::fclose(f);
       return false;
     }
+    info.nIn = static_cast<uint32_t>(ins.size());
+    uint64_t inTot = 0;
+    for (size_t k = 0; k < ins.size(); ++k) {
+      if (k > 0) inTot = (inTot + 63ULL) & ~63ULL;
+      info.inRelOff[k] = inTot;
+      info.inBytes[k] = ins[k].bytes;
+      inTot += ins[k].bytes;
+    }
     info.nt = static_cast<uint32_t>(1u + outs.size());
-    info.bytes[0] = ins[0].bytes;
+    info.bytes[0] = inTot;
     if (outs.size() == 2u) {
       const int iu = (outs[0].name == "p3u_o") ? 0 : 1;
       info.bytes[1] = outs[iu].bytes;

@@ -62,8 +62,10 @@ assert sgsr3.DITTO_DLL == "dittosr/amd_fidelityfx_upscaler_dx12.dll"  # the fork
 
 # ---- 6. observed_api: OptiScaler's own IdentifyGpu probe calls D3D12CreateDevice in every game
 # (native Vulkan too) before its "Detected GPUs:" summary. A post-probe D3D12CreateDevice is the
-# game (DX12); a probe-only log is native Vulkan, so Enshrouded gets VELA_VK_SPOOF_GPU=nvidia.
-probe_log = (
+# game (DX12); a probe-only log with real Vulkan init is native Vulkan, so Enshrouded gets VELA_VK_SPOOF_GPU=nvidia.
+# Meanwhile the startup config banner ("Upscalers.VulkanUpscaler: sgsr3") prints for EVERY game including DX12-only
+# games and MUST NOT falsely detect as "vulkan" (VELA-NW4ZF3).
+banner_only_log = (
     " Upscalers.VulkanUpscaler: sgsr3\r\n"
     " hkvkCreateInstance Skipping because DXVK/VKD3D is creating a D3D device\r\n"
     " GetDriverStore Failed to query adapter info -3FFFFFFE\r\n"
@@ -77,8 +79,10 @@ probe_log = (
     "\r\n"
     " hkvkCreateInstance Skipping because DXVK/VKD3D is creating a D3D device\r\n"
 )
+assert sgsr3.observed_api(banner_only_log) is None, sgsr3.observed_api(banner_only_log)
+probe_log = banner_only_log + " hkvkCreateSwapchainKHR swapchain created\r\n"
 assert sgsr3.observed_api(probe_log) == "vulkan", sgsr3.observed_api(probe_log)
-dx12_log = probe_log + "hkD3D12CreateDevice Adapter Desc: Turnip Adreno (TM) 830\r\n"
+dx12_log = banner_only_log + "hkD3D12CreateDevice Adapter Desc: Turnip Adreno (TM) 830\r\n"
 assert sgsr3.observed_api(dx12_log) == "dx12", sgsr3.observed_api(dx12_log)
 # the gamecheck verdict for a mixed DX12+Vulkan title (Enshrouded) becomes Vulkan from it
 enshrouded = {**base, "inputs": ["DLSS", "XeSS"]}

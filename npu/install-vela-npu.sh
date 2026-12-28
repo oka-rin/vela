@@ -1,25 +1,25 @@
 #!/bin/sh
-# Vela NPU system part, package 47: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR (CuNNy-4x24/4x32/8x32 2x & 1.5x SSAA incl. 1080p/1200p/1440p/1600p, QuickSRNet) & ML FrameGen 2.4 on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
+# Vela NPU system part, package 49: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR (CuNNy-4x24/4x32/8x32 2x & 1.5x SSAA incl. 1080p/1200p/1440p/1600p, QuickSRNet Medium/Large 2x & 3x, FastSal-A VRS saliency) & ML FrameGen 2.4 (Practical-RIFE v4.15/v4.22/v4.25-lite, ANVIL-S NoAdd, fused SR+FG super-graph) on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
 # Snapdragon 8 Gen 3, SM8650; Snapdragon 8 Elite, SM8750, experimental; Snapdragon 8 Elite Gen 5, SM8850, experimental; Dragonwing Q-7790 / Retroid Pocket Duo, Q7790, experimental).
 # Needs sudo ONCE (it adds a system extension, a udev rule and system services). Run in Desktop mode -> Konsole, game closed:
 #   curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh | sudo sh
 # What it does:
-#   1. downloads vela-npu-sysext-38.raw (hardened NPU daemon with RT scheduling, SSR auto-recovery, rootless diag ring, Auto/Eco/Perf power modes, adaptive inter-frame HMX sleep, 18 zero-spill One-View v3 FSR 4 graphs incl. 1440p, 24 zero-spill Universal NPU SR graphs incl. 16:10/1440p CuNNy 4x32/8x32, and deduplicated ML FrameGen 2.4 graphs incl. MIT Practical-RIFE v4.15-lite 288/256/224 b23 & v4.25-lite b34_split across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
+#   1. downloads vela-npu-sysext-49.raw (hardened NPU daemon with RT scheduling, SSR auto-recovery, multi-input super-graph support, clean SIGTERM teardown, automatic HTP v73 HVX=2 determinism, rootless diag ring, Auto/Eco/Perf power modes, adaptive inter-frame HMX sleep, universal VWP2 packs for 68 canonical models compiled on-device across HTP v73/low4/v75/v79/v81, quic/fastrpc, and the
 #      Qualcomm AI Engine Direct (QNN) runtime 2.47.0.260601, unmodified) and checks its sha256;
 #   2. reads the DSP shell and C++ runtime (3 files) read-only from your device's own dsp partition;
 #   3. installs both as systemd system extensions in /var/lib/extensions (with atomic rollback on failure), enables the
 #      NPU daemon, and checks each graph with a fixed input. Prints "Vela NPU: OK" or "Vela NPU: FAILED" + the reason.
-# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-38.raw>, --force.
+# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-49.raw>, --force.
 # The image carries the QNN runtime (no SDK download); library search paths: /usr/lib64/vela-npu only; root:root, umask 022.
 set -u
 umask 022
 export LC_ALL=C
-VER=47
-# TAG: the release that carries vela-npu-sysext-47.raw (the image is attached to that release as an asset)
-TAG=v0.34.1
+VER=49
+# TAG: the release that carries vela-npu-sysext-49.raw (the image is attached to that release as an asset)
+TAG=v0.35.0
 BASE_URL="https://github.com/zrprod9-cmyk/vela/releases/download/$TAG"
 IMAGE=vela-npu-sysext-$VER.raw
-IMAGE_SHA256=f8a252423b96b3f4585f049d1fa4ca00a139f0b897515701156dc865ec8a4539
+IMAGE_SHA256=34a0269296e69b43c5066aeb6b1fa04a53442b0866bac0f5e41ae69f73fd04b0
 EXT=/var/lib/extensions
 QDIR=/var/lib/extensions/armada-vela-npu-qnn
 # One daemon serves all graphs (one cDSP session). The graphs are loaded on first use, so the check below loads each one in turn.
@@ -105,6 +105,60 @@ find_cdsp_fw() {
     case "$fw" in ""|*.xz) ;; *) [ -r "/usr/lib/firmware/$fw" ] && { printf '%s\n' "/usr/lib/firmware/$fw"; return 0; } ;; esac
   done
 }
+find_os_dsp_dir() {
+  _yaml=${VELA_NPU_HEXAGON_YAML:-/usr/share/hexagon-dsp/conf.d/armada.yaml}
+  _base=${VELA_NPU_HEXAGON_DIR:-/usr/share/hexagon-dsp}
+  [ -f "$_yaml" ] || return 1
+  _model=""
+  if [ "${DRY:-0}" = 1 ] && [ -n "${VELA_NPU_MODEL:-}" ]; then
+    _model=$VELA_NPU_MODEL
+  else
+    for _mp in /proc/device-tree/model /sys/class/dmi/id/product_name; do
+      [ -r "$_mp" ] || continue
+      _model=$(tr '\0' '\n' < "$_mp" 2>/dev/null | head -n 1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+      [ -n "$_model" ] && break
+    done
+  fi
+  [ -n "$_model" ] || return 1
+  _rel=$(awk -v model="$_model" '
+    BEGIN { cur = ""; rel = "" }
+    {
+      sub(/\r$/, "")
+      line = $0
+      s = line
+      sub(/^[ \t]+/, "", s)
+      sub(/[ \t]+$/, "", s)
+      if (s == "" || substr(s, 1, 1) == "#" || s == "machines:") next
+      ltrim = line
+      sub(/^ +/, "", ltrim)
+      indent = length(line) - length(ltrim)
+      if (indent <= 2 && substr(s, length(s), 1) == ":") {
+        k = substr(s, 1, length(s) - 1)
+        sub(/^[ \t]+/, "", k); sub(/[ \t]+$/, "", k)
+        gsub(/^["\047]+|["\047]+$/, "", k)
+        cur = k
+      } else if (cur == model && index(s, "DSP_LIBRARY_PATH:") > 0) {
+        p = index(s, "DSP_LIBRARY_PATH:")
+        v = substr(s, p + 17)
+        sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
+        gsub(/^["\047]+|["\047]+$/, "", v)
+        rel = v
+        exit
+      }
+    }
+    END { if (rel != "") print rel }
+  ' "$_yaml" 2>/dev/null || true)
+  [ -n "$_rel" ] || return 1
+  case "$_rel" in /*) return 1 ;; esac
+  case "/$_rel/" in */../*) return 1 ;; esac
+  for _cand in "$_base/$_rel/cdsp" "$_base/$_rel"; do
+    if [ -d "$_cand" ] && [ -s "$_cand/fastrpc_shell_unsigned_3" ] && [ -s "$_cand/libc++.so.1" ] && [ -s "$_cand/libc++abi.so.1" ]; then
+      printf '%s\n' "$_cand"
+      return 0
+    fi
+  done
+  return 1
+}
 rollback_sysext() {
   [ "$HAVE_BACKUP" = 1 ] || return 0
   say "== rolling back to previous Vela NPU package"
@@ -155,7 +209,7 @@ if [ -n "$DT" ]; then
   elif echo "$compat" | grep -qx "qcom,sm8650" || echo "$compat" | grep -qx "qcom,sm8650p" || echo "$compat" | grep -qx "qcom,sm8650q" || echo "$compat" | grep -qx "qcom,sm8650-q" || echo "$compat" | grep -qx "qcom,qcs8650" || [ "$sid" = 557 ] || [ "$sid" = 577 ] || [ "$sid" = 657 ] || [ "$sid" = 658 ] || [ "$sid" = 682 ]; then CHIP=SM8650
   elif echo "$compat" | grep -qx "qcom,sm8750" || echo "$compat" | grep -qx "qcom,sun" || echo "$compat" | grep -qx "qcom,sunp" || [ "$sid" = 618 ] || [ "$sid" = 639 ] || [ "$sid" = 706 ]; then CHIP=SM8750
   elif echo "$compat" | grep -qx "qcom,kaanapali" || echo "$compat" | grep -qx "qcom,sm8850" || echo "$compat" | grep -qx "qcom,canoe" || echo "$compat" | grep -qx "qcom,canoep" || [ "$sid" = 660 ] || [ "$sid" = 661 ]; then CHIP=SM8850
-  elif echo "$compat" | grep -qx "qcom,eliza" || echo "$compat" | grep -qx "retroidpocket,duo" || [ "$sid" = 732 ]; then CHIP=Q7790
+  elif echo "$compat" | grep -qx "qcom,eliza" || echo "$compat" | grep -qx "retroidpocket,duo" || [ "$sid" = 732 ] || [ "$sid" = 733 ] || [ "$sid" = 757 ]; then CHIP=Q7790
   else fail "the NPU graphs are built for Snapdragon 8 Gen 2 (SM8550), 8 Gen 3 (SM8650), 8 Elite (SM8750), 8 Elite Gen 5 (SM8850) and Dragonwing Q-7790 / Retroid Pocket Duo (Q7790) only; on this chip Vela runs FSR 4 on the GPU"; fi
 fi
 case $CHIP in
@@ -165,9 +219,19 @@ case $CHIP in
   SM8850) say "  chip: Snapdragon 8 Elite Gen 5 (SM8850): experimental. HTP v81 runtime (v81/ graphs if bundled, else HTP v73 graphs; same output hashes as SM8550)";;
   Q7790) say "  chip: Dragonwing Q-7790 / Retroid Pocket Duo (Q7790): experimental. HTP v73 graphs";;
 esac
+CDSP_DEV=${VELA_NPU_CDSP_DEV:-/dev/fastrpc-cdsp}
+CDSP_SEC_DEV=${VELA_NPU_CDSP_SEC_DEV:-/dev/fastrpc-cdsp-secure}
+if [ $DRY = 0 ] && [ ! -e "$CDSP_DEV" ] && [ ! -e "$CDSP_SEC_DEV" ]; then
+  modprobe fastrpc 2>/dev/null || true
+fi
+if [ "$FORCE" = 0 ] && { [ $DRY = 0 ] || [ "${VELA_NPU_CHECK_CDSP:-0}" = 1 ]; }; then
+  if [ ! -e "$CDSP_DEV" ] && [ ! -e "$CDSP_SEC_DEV" ]; then
+    fail "This device's ArmadaOS image does not expose the Qualcomm NPU (/dev/fastrpc-cdsp missing). Wait for an ArmadaOS build with cDSP enabled, or pass --force to bypass."
+  fi
+fi
 USER_NAME=${SUDO_USER:-armada}; USER_HOME=$(getent passwd "$USER_NAME" | cut -d: -f6); USER_UID=$(id -u "$USER_NAME" 2>/dev/null || echo 1000)
 [ "$USER_UID" = 1000 ] || say "WARNING: the NPU daemon accepts only uid 1000 (the default armadaOS user); $USER_NAME has uid $USER_UID"
-for t in sha256sum systemd-sysext systemctl udevadm debugfs runuser pgrep; do command -v $t >/dev/null 2>&1 || fail "missing tool: $t"; done
+for t in sha256sum systemd-sysext systemctl udevadm runuser pgrep; do command -v $t >/dev/null 2>&1 || fail "missing tool: $t"; done
 STAGE=${VELA_NPU_STAGE_DIR:-${TMPDIR:-/tmp}}
 mkdir -p "$STAGE" 2>/dev/null || STAGE=/tmp
 W=$(mktemp -d "$STAGE/vela-npu-install.XXXXXX") || fail "cannot make a temp folder"
@@ -182,20 +246,44 @@ say "  sha256 ok"
 
 mkdir -p "$W/stage/usr/lib/rfsa/adsp" "$W/stage/usr/lib/extension-release.d"
 
-say "== 2. DSP shell and C++ runtime from this device's dsp partition (read-only)"
-SLOT=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^androidboot.slot_suffix=//p' | head -1); SLOT=${SLOT:-_a}
-PART=${VELA_NPU_PART:-/dev/disk/by-partlabel/dsp$SLOT}; [ -e "$PART" ] || fail "no dsp partition $PART"
-echo "$DSP_FILES" | while read -r sha name; do
-  debugfs -R "dump /cdsp/$name $W/stage/usr/lib/rfsa/adsp/$name" "$PART" >/dev/null 2>&1
-  [ -s "$W/stage/usr/lib/rfsa/adsp/$name" ] || { echo x; break; }
-  if echo "$sha  $W/stage/usr/lib/rfsa/adsp/$name" | sha256sum -c --status; then echo "  ok $name" >&2
-  elif [ "$CHIP" != SM8550 ]; then echo "  ok $name ($CHIP device copy)" >&2
-  else echo "  ok $name (different build than RP6; using this device's own copy)" >&2; fi
-done | grep -qx x && fail "cannot read the /cdsp/ files from $PART"
+say "== 2. DSP shell and C++ runtime (armadaOS hexagon-dsp or this device's dsp partition)"
+OS_DSP_DIR=""
+if [ -z "${VELA_NPU_PART:-}" ]; then
+  OS_DSP_DIR=$(find_os_dsp_dir || true)
+fi
+if [ -n "$OS_DSP_DIR" ]; then
+  DSP_SRC=$OS_DSP_DIR
+  say "  using armadaOS DSP files from $OS_DSP_DIR"
+  echo "$DSP_FILES" | while read -r sha name; do
+    cp -p "$OS_DSP_DIR/$name" "$W/stage/usr/lib/rfsa/adsp/$name" 2>/dev/null || { echo x; break; }
+    [ -s "$W/stage/usr/lib/rfsa/adsp/$name" ] || { echo x; break; }
+    if echo "$sha  $W/stage/usr/lib/rfsa/adsp/$name" | sha256sum -c --status; then echo "  ok $name" >&2
+    elif [ "$CHIP" != SM8550 ]; then echo "  ok $name ($CHIP device copy)" >&2
+    else echo "  ok $name (armadaOS copy)" >&2; fi
+  done | grep -qx x && fail "cannot copy DSP files from $OS_DSP_DIR"
+else
+  command -v debugfs >/dev/null 2>&1 || fail "missing tool: debugfs"
+  SLOT=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^androidboot.slot_suffix=//p' | head -1); SLOT=${SLOT:-_a}
+  PART=${VELA_NPU_PART:-/dev/disk/by-partlabel/dsp$SLOT}; [ -e "$PART" ] || fail "no dsp partition $PART"
+  DSP_SRC=$PART
+  echo "$DSP_FILES" | while read -r sha name; do
+    debugfs -R "dump /cdsp/$name $W/stage/usr/lib/rfsa/adsp/$name" "$PART" >/dev/null 2>&1
+    [ -s "$W/stage/usr/lib/rfsa/adsp/$name" ] || { echo x; break; }
+    if echo "$sha  $W/stage/usr/lib/rfsa/adsp/$name" | sha256sum -c --status; then echo "  ok $name" >&2
+    elif [ "$CHIP" != SM8550 ]; then echo "  ok $name ($CHIP device copy)" >&2
+    else echo "  ok $name (different build than RP6; using this device's own copy)" >&2; fi
+  done | grep -qx x && fail "cannot read the /cdsp/ files from $PART"
+fi
 chmod 0644 "$W"/stage/usr/lib/rfsa/adsp/*
-FW_TAG=""; [ $DRY = 1 ] || { CDSP_FW=$(find_cdsp_fw || true); [ -n "$CDSP_FW" ] && FW_TAG=$(cdsp_build_tag "$CDSP_FW"); }
+FW_TAG=""
+if [ $DRY = 1 ]; then
+  FW_TAG=${VELA_NPU_FW_TAG:-}
+else
+  CDSP_FW=$(find_cdsp_fw || true)
+  [ -n "$CDSP_FW" ] && FW_TAG=$(cdsp_build_tag "$CDSP_FW")
+fi
 PART_TAG=$(cdsp_build_tag "$W/stage/usr/lib/rfsa/adsp/fastrpc_shell_unsigned_3")
-if [ $DRY = 0 ] && [ -z "${VELA_NPU_PART:-}" ] && [ "$FORCE" = 0 ] && [ -n "$FW_TAG" ] && \
+if [ $DRY = 0 ] && [ -z "${VELA_NPU_PART:-}" ] && [ -z "$OS_DSP_DIR" ] && [ "$FORCE" = 0 ] && [ -n "$FW_TAG" ] && \
    [ -r "$QDIR/usr/lib/rfsa/adsp/fastrpc_shell_unsigned_3" ] && [ -r "$QDIR/usr/lib/rfsa/adsp/libc++.so.1" ] && [ -r "$QDIR/usr/lib/rfsa/adsp/libc++abi.so.1" ]; then
   CUR_TAG=$(cdsp_build_tag "$QDIR/usr/lib/rfsa/adsp/fastrpc_shell_unsigned_3")
   if [ "$CUR_TAG" = "$FW_TAG" ] && [ "$PART_TAG" != "$FW_TAG" ]; then
@@ -205,12 +293,17 @@ if [ $DRY = 0 ] && [ -z "${VELA_NPU_PART:-}" ] && [ "$FORCE" = 0 ] && [ -n "$FW_
 fi
 STAGE_TAG=$(cdsp_build_tag "$W/stage/usr/lib/rfsa/adsp/fastrpc_shell_unsigned_3")
 if [ "$CHIP" = SM8550 ] && [ -n "$FW_TAG" ] && [ -n "$STAGE_TAG" ] && [ "$STAGE_TAG" != "$FW_TAG" ] && [ "$FORCE" = 0 ]; then
-  fail "DSP shell version mismatch on $CHIP: $PART has $STAGE_TAG but armadaOS cDSP firmware is $FW_TAG (FastRPC init fails with 0x80000416). Re-run with VELA_NPU_PART=/path/to/compatible-dsp.img, or pass --force to test anyway."
+  say ""
+  say "To re-run with a compatible DSP image:"
+  say "  curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh | sudo VELA_NPU_PART=/path/to/compatible-dsp.img sh"
+  say "Or to bypass this check and test anyway:"
+  say "  curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh | sudo sh -s -- --force"
+  fail "DSP shell version mismatch on $CHIP: $DSP_SRC has $STAGE_TAG but armadaOS cDSP firmware is $FW_TAG (FastRPC init fails with 0x80000416)."
 fi
 cat > "$W/stage/usr/lib/extension-release.d/extension-release.armada-vela-npu-qnn" <<R
 ID=_any
 ARCHITECTURE=arm64
-# Not used by systemd-sysext: the device's DSP shell + C++ runtime for Vela NPU package $VER, from $PART (name kept from the first installer)
+# Not used by systemd-sysext: the device's DSP shell + C++ runtime for Vela NPU package $VER, from $DSP_SRC (name kept from the first installer)
 X_VELA_NPU_PACKAGE=$VER
 X_VELA_NPU_PART=dsp (the device's DSP shell; the QNN runtime is in armada-vela-npu.raw)
 R
@@ -431,7 +524,7 @@ $g FAILED ${h:-none}"; fi
   if mkdir -p "$(dirname "$ANF_FILE")" 2>/dev/null && printf '%s\n' "$ANF_TXT" > "$ANF_FILE" 2>/dev/null; then chown "$USER_NAME" "$(dirname "$ANF_FILE")" "$ANF_FILE" 2>/dev/null || true; fi
 else say "  ANF graphs are not checked on $CHIP (Adreno Neural Fusion runs on the Snapdragon 8 Gen 2 and 8 Gen 3 only for now)"; fi
 say "  Universal NPU Upscaler & AMD FSR 4.0.2 ML FrameGen graphs (on-demand QNN HTP)"
-for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_m2x_900_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny8x32_m2x_900_d2s2 cunny4x32_m2x_600_d2s2 cunny8x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny8x32_m15x_800_d2s3 cunny4x32_m2x_720_d2s2 cunny8x32_m2x_720_d2s2 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 cunny8x32_m15x_960_1712_d2s3 cunny_m133x_1080_d2s2 cunny8x32_m133x_1080_d2s2 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 rife425_lite_288x160_pyr_gs16_b34 rife415_lite_320x192_pyr_gs16_b23 rife415_lite_288x160_pyr_gs16_b23 rife415_lite_256x160_pyr_gs16_b23 rife415_lite_224x128_pyr_gs16_b23 rife415_lite_448x256_pyr_gs16_b23 rife415_lite_576x320_pyr_gs16_b23; do s=fsr4npud_$g
+for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_m2x_900_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny8x32_m2x_900_d2s2 cunny4x32_m2x_600_d2s2 cunny8x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny8x32_m15x_800_d2s3 cunny4x32_m2x_720_d2s2 cunny8x32_m2x_720_d2s2 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 cunny8x32_m15x_960_1712_d2s3 cunny_m133x_1080_d2s2 cunny8x32_m133x_1080_d2s2 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m15x_720_v2 qsr_m3x_360_d2s3 qsr_l3x_360_d2s3 sesr_m11_540_d2s2_fast fastsal_a_256x144 mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 rife425_lite_288x160_pyr_gs16_b34 rife415_lite_320x192_pyr_gs16_b23 rife415_lite_288x160_pyr_gs16_b23 rife415_lite_256x160_pyr_gs16_b23 rife415_lite_224x128_pyr_gs16_b23 rife415_lite_448x256_pyr_gs16_b23 rife415_lite_576x320_pyr_gs16_b23 rife422_lite_320x192_gs16 rife422_lite_512x288_gs16 anvil_s_544_noadd fused_c4x32_rife415_540; do s=fsr4npud_$g
   [ -e "/usr/lib64/vela-npu/$g.bin" ] || [ -e "/usr/lib64/vela-npu/v79/$g.bin" ] || [ -e "/usr/lib64/vela-npu/v81/$g.bin" ] || [ -e "/usr/lib64/vela-npu/packs/sr.wpack" ] || [ -e "/usr/lib64/vela-npu/packs/fg.wpack" ] || continue
   ok=0; tries=0; o=""
   while [ $tries -lt 3 ]; do tries=$((tries + 1))
@@ -446,7 +539,10 @@ for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720
   else
     reason=$(echo "$o" | grep -m1 "^FAIL" || echo "$o" | tail -n 1)
     jlog=$(journalctl -b -u "$UNIT" --no-pager -n 15 2>/dev/null | grep -E "rc 0x|FAIL|failed|timeout|timed out" | tail -n 1 | sed 's/.*fsr4npud\[[0-9]*\]: *//')
-    if { [ "$g" = "mlfi_fused_320_w8a8" ] || [ "$g" = "mlfi_fg2_192_s160_3lvl_u8" ] || [ "$g" = "rife425_lite_288x160_pyr_gs16_b34" ] || [ "$g" = "rife415_lite_320x192_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_288x160_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_256x160_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_224x128_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_448x256_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_576x320_pyr_gs16_b23" ]; } && { [ "$CHIP" = SM8750 ] || [ "$CHIP" = SM8850 ] || [ "$CHIP" = Q7790 ]; }; then
+    if [ "$g" = "rife422_lite_512x288_gs16" ] && { [ "$CHIP" = SM8550 ] || [ "$CHIP" = SM8650 ] || [ "$CHIP" = Q7790 ]; }; then
+      say "  WARN $g (v79/v81 high-res FG skipped on $CHIP; service $up${reason:+: $reason})"
+      [ -n "$jlog" ] && say "       daemon log: $jlog"
+    elif { [ "$g" = "mlfi_fused_320_w8a8" ] || [ "$g" = "mlfi_fg2_192_s160_3lvl_u8" ] || [ "$g" = "rife425_lite_288x160_pyr_gs16_b34" ] || [ "$g" = "rife415_lite_320x192_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_288x160_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_256x160_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_224x128_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_448x256_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_576x320_pyr_gs16_b23" ] || [ "$g" = "rife422_lite_320x192_gs16" ] || [ "$g" = "rife422_lite_512x288_gs16" ] || [ "$g" = "anvil_s_544_noadd" ] || [ "$g" = "fused_c4x32_rife415_540" ]; } && { [ "$CHIP" = SM8750 ] || [ "$CHIP" = SM8850 ] || [ "$CHIP" = Q7790 ]; }; then
       say "  WARN $g (optional optical-flow FG skipped on experimental $CHIP; service $up${reason:+: $reason})"
       [ -n "$jlog" ] && say "       daemon log: $jlog"
     else

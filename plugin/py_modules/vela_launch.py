@@ -136,6 +136,9 @@ def is_vela_active(aid, env, kits=None):
         for key in ("VELA_NPU", "VELA_NPUSR", "VELA_NPUFG", "VELA_NPUFG_STANDBY"):
             if env.get(key) == "1":
                 return True
+        vrs_v = str(env.get("VELA_VRS") or "").strip().lower()
+        if vrs_v and vrs_v not in ("0", "off", "false"):
+            return True
     if not aid:
         return False
     kits_dir = kits or KITS
@@ -149,7 +152,11 @@ def is_vela_active(aid, env, kits=None):
         nx_path = os.path.join(settings_dir, "npu_extra", f"{aid}.json")
         with open(nx_path, encoding="utf-8") as f:
             st = json.load(f)
-        if isinstance(st, dict) and (bool(st.get("fg")) or str(st.get("sr") or "off").lower() != "off"):
+        if isinstance(st, dict) and (
+            bool(st.get("fg"))
+            or str(st.get("sr") or "off").lower() != "off"
+            or str(st.get("vrs_mode") or "off").lower() not in ("", "0", "off", "false")
+        ):
             return True
     except (OSError, ValueError):
         pass
@@ -421,6 +428,17 @@ def _is_windows_launch(args):
     return False
 
 
+def _is_machlator_launch(args):
+    """True when args launch a macOS game via Machlator (never a Windows/Proton launch)."""
+    if not args or _is_windows_launch(args):
+        return False
+    for a in args:
+        s = str(a).lower().replace("\\", "/")
+        if any("machlator" in seg for seg in s.split("/")):
+            return True
+    return False
+
+
 def metalfx_env(appid, kits=None):
     """The environment of the game's MetalFX kit (<kits>/<appid>/metalfx.json, written by the panel: VK_LAYER_VELA_mtlfx and
     its FSR 4), or {}: no kit, or the kit is off. Only VELA_* and FSR4_VK_* names are taken."""
@@ -656,8 +674,116 @@ NPUFG_MANIFESTS = (
     os.path.join(".local", "share", "vulkan", "implicit_layer.d", "VkLayer_VELA_npu_30_fg.json"),
     os.path.join(".local", "share", "vulkan", "implicit_layer.d", "VkLayer_VELA_npufg.json"),
 )
+NPUSR_MANIFESTS = (
+    os.path.join(".local", "share", "vulkan", "implicit_layer.d", "VkLayer_VELA_npu_20_sr.json"),
+    os.path.join(".local", "share", "vulkan", "implicit_layer.d", "VkLayer_VELA_npusr.json"),
+)
 NPUFG_MANIFEST = NPUFG_MANIFESTS[0]
+IMPLICIT_LAYER_REL = os.path.join(".local", "share", "vulkan", "implicit_layer.d")
 NPUFG_LIVE_DIR = "/tmp/vela-live"
+ARMADA_PERF_STATE_PATH = "/run/armada/perf-state.json"
+_ARMADA_FG_ENVS = ("GAMESCOPE_FRAME_GENERATION", "ARMADA_FRAME_GENERATION", "ARMADA_FG")
+
+
+def _entry_fg_flag(entry):
+    if not isinstance(entry, dict):
+        return None
+    for key in ("frameGeneration", "frame_generation"):
+        if key in entry and isinstance(entry[key], bool):
+            return entry[key]
+        if key in entry and isinstance(entry[key], (int, str)):
+            s = str(entry[key]).strip().lower()
+            if s in ("1", "true", "on", "yes"):
+                return True
+            if s in ("0", "false", "off", "no"):
+                return False
+    return None
+
+
+def armada_compositor_fg_enabled(home=None, appid=None, env=None, perf_state_path=ARMADA_PERF_STATE_PATH):
+    """True when ArmadaOS PR #1210 Gamescope compositor Frame Generation is active for this game."""
+    if env:
+        for k in _ARMADA_FG_ENVS:
+            val = str(env.get(k) or "").strip().lower()
+            if val and val not in ("0", "false", "off"):
+                return True
+    aid = str(appid) if appid not in (None, "") else None
+    base = home or (env.get("HOME") if env else None) or os.path.expanduser("~")
+    if base:
+        tw_path = os.path.join(base, ".config", "armada", "game-tweaks.json")
+        try:
+            with open(tw_path, encoding="utf-8", errors="replace") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            game_val = None
+            if aid:
+                games = data.get("games")
+                if isinstance(games, dict) and aid in games:
+                    game_val = _entry_fg_flag(games.get(aid))
+                if game_val is None and aid in data:
+                    game_val = _entry_fg_flag(data.get(aid))
+            if game_val is not None:
+                if game_val:
+                    return True
+                return False
+            for gkey in ("global", "default"):
+                if _entry_fg_flag(data.get(gkey)) is True:
+                    return True
+    if perf_state_path:
+        try:
+            with open(perf_state_path, encoding="utf-8", errors="replace") as f:
+                ps = json.load(f)
+        except (OSError, ValueError):
+            ps = None
+        if isinstance(ps, dict):
+            if _entry_fg_flag(ps) is True:
+                return True
+            for sub in ("override", "effective", "compositor"):
+                if _entry_fg_flag(ps.get(sub)) is True:
+                    return True
+    return False
+
+
+def npusr_enabled(appid, kits=None):
+    """True when the game's npu_extra state has Universal NPU Upscale enabled."""
+    try:
+        settings_dir = os.path.dirname(os.path.normpath(kits or KITS))
+        with open(os.path.join(settings_dir, "npu_extra", f"{appid}.json"), encoding="utf-8") as f:
+            st = json.load(f)
+        return isinstance(st, dict) and str(st.get("sr") or "off").lower() != "off"
+    except (OSError, ValueError):
+        return False
+
+
+def inject_npusr_env(env, home=None, live_dir=NPUFG_LIVE_DIR, args=None, game_dir=None, kits=None):
+    """Ensure Vela's implicit Vulkan layer directory is exposed via VK_ADD_IMPLICIT_LAYER_PATH inside SteamLinuxRuntime /
+    pressure-vessel containers whenever any Vela Vulkan layer is enabled, and default SR live/log file paths if missing."""
+    if anticheat_blocked(args, env, game_dir=game_dir, kits=kits):
+        return env
+    aid = app_id(env, kits)
+    sr_on = (env.get("DISABLE_VELA_NPUSR") != "1") and (
+        env.get("VELA_NPUSR") == "1" or (aid is not None and npusr_enabled(aid, kits=kits))
+    )
+    fg_on = (env.get("DISABLE_VELA_NPUFG") != "1") and (env.get("VELA_NPUFG") == "1")
+    npu_on = (env.get("DISABLE_VELA_NPU") != "1") and (env.get("VELA_NPU") == "1")
+    if not (sr_on or fg_on or npu_on):
+        return env
+    out = dict(env)
+    base = home or out.get("HOME") or os.path.expanduser("~")
+    if base:
+        layer_dir = os.path.join(base, IMPLICIT_LAYER_REL)
+        if os.path.isdir(layer_dir):
+            sep = os.pathsep
+            existing = [p for p in (out.get("VK_ADD_IMPLICIT_LAYER_PATH") or "").split(sep) if p]
+            if layer_dir not in existing:
+                existing.append(layer_dir)
+                out["VK_ADD_IMPLICIT_LAYER_PATH"] = sep.join(existing)
+    if sr_on and aid and out.get("VELA_NPUSR") == "1":
+        out.setdefault("VELA_NPUSR_LIVE_FILE", os.path.join(live_dir, f"npusr-{aid}.ini"))
+        out.setdefault("VELA_NPUSR_LOG_FILE", os.path.join(live_dir, f"npusr-{aid}.log"))
+    return out
 
 
 def apply_anti_lag_env(env, appid=None, kits=None, args=None, game_dir=None):
@@ -693,21 +819,63 @@ def apply_anti_lag_env(env, appid=None, kits=None, args=None, game_dir=None):
     return out
 
 
-def npufg_enabled(appid, kits=None):
-    """True when the game's npu_extra state has FrameGen enabled."""
+def _read_npu_extra_state(appid, kits=None):
+    if not appid:
+        return None
     try:
         settings_dir = os.path.dirname(os.path.normpath(kits or KITS))
         with open(os.path.join(settings_dir, "npu_extra", f"{appid}.json"), encoding="utf-8") as f:
             st = json.load(f)
-        return isinstance(st, dict) and bool(st.get("fg"))
+        return st if isinstance(st, dict) else None
     except (OSError, ValueError):
-        return False
+        return None
 
 
-def inject_npufg_standby(env, home=None, live_dir=NPUFG_LIVE_DIR, args=None, game_dir=None, kits=None, vela_active=None):
+def _vrs_env_value(val):
+    s = str(val or "").strip().lower()
+    if s in ("1", "balanced", "on", "true"):
+        return "1"
+    if s in ("2", "performance", "perf", "high"):
+        return "2"
+    if s in ("arm", "standby"):
+        return "arm"
+    return None
+
+
+def apply_vrs_env(env, appid=None, kits=None, args=None, game_dir=None, home=None, live_dir=NPUFG_LIVE_DIR):
+    """Arm Vela-VRS (Smart Shading) at launch only when enabled for this game (zero overhead when off).
+    Preserves any explicit user VELA_VRS override (e.g. VELA_VRS=arm/1/2) and skips anti-cheat games."""
+    if anticheat_blocked(args, env, game_dir=game_dir, kits=kits):
+        return env
+    aid = appid or app_id(env, kits)
+    st = _read_npu_extra_state(aid, kits=kits)
+    vrs_val = _vrs_env_value(st.get("vrs_mode") if st else None)
+    if not vrs_val:
+        return env
+    out = dict(env)
+    out.setdefault("VELA_VRS", vrs_val)
+    # If neither FG nor SR layer is active, arm standalone VRS through npusr in zero-copy sr=off standby.
+    if out.get("VELA_NPUFG") != "1" and out.get("VELA_NPUSR") != "1" and out.get("DISABLE_VELA_NPUSR") != "1":
+        base = home or out.get("HOME") or os.path.expanduser("~")
+        if base and any(os.path.isfile(os.path.join(base, m)) for m in NPUSR_MANIFESTS):
+            out["VELA_NPUSR"] = "1"
+            out.setdefault("VELA_NPUSR_MODEL", "off")
+            if aid:
+                out.setdefault("VELA_NPUSR_LIVE_FILE", os.path.join(live_dir, f"npusr-{aid}.ini"))
+    return out
+
+
+def npufg_enabled(appid, kits=None):
+    """True when the game's npu_extra state has FrameGen enabled."""
+    st = _read_npu_extra_state(appid, kits=kits)
+    return bool(st and st.get("fg"))
+
+
+def inject_npufg_standby(env, home=None, live_dir=NPUFG_LIVE_DIR, args=None, game_dir=None, kits=None, vela_active=None,
+                         perf_state_path=ARMADA_PERF_STATE_PATH):
     """Attach VK_LAYER_VELA_npufg in 0ms standby mode so FrameGen can be toggled live mid-game without restarting.
     Only games whose npu_extra state has FG enabled get the layer; a manifest alone must not attach it.
-    Never injects into anti-cheat games or games where Vela is completely OFF (zero footprint)."""
+    Never injects into anti-cheat games, games where Vela is completely OFF, or when ArmadaOS compositor FG is active."""
     if env.get("DISABLE_VELA_NPUFG") == "1":
         return env
     if anticheat_blocked(args, env, game_dir=game_dir, kits=kits):
@@ -721,7 +889,11 @@ def inject_npufg_standby(env, home=None, live_dir=NPUFG_LIVE_DIR, args=None, gam
     active = vela_active if vela_active is not None else is_vela_active(aid, env, kits=kits)
     if not active:
         return env
-    if not npufg_enabled(aid, kits=kits):
+    st = _read_npu_extra_state(aid, kits=kits)
+    if not (st and st.get("fg")):
+        return env
+    if env.get("VELA_NPUFG") != "1" and armada_compositor_fg_enabled(base, aid, env=env, perf_state_path=perf_state_path):
+        log("Armada compositor Frame Generation is active: skipping Vela FrameGen standby to avoid double-FG conflict", aid)
         return env
     out = dict(env)
     out.setdefault("VELA_NPUFG", "1")
@@ -729,6 +901,9 @@ def inject_npufg_standby(env, home=None, live_dir=NPUFG_LIVE_DIR, args=None, gam
     out.setdefault("VELA_NPUFG_LIVE_FILE", os.path.join(live_dir, f"npufg-{aid}.ini"))
     out.setdefault("VELA_NPUFG_LOG_FILE", os.path.join(live_dir, f"npufg-{aid}.log"))
     out.setdefault("VELA_NPU_SLOW_MS", "45")
+    eng = str(st.get("fg_engine") or "").strip().lower()
+    if eng in ("npu", "qcom_bm", "qcom_hybrid"):
+        out.setdefault("VELA_NPUFG_ENGINE", eng)
     return out
 
 
@@ -784,6 +959,10 @@ def main(argv=None):
     mfx = {}
     try:
         aid_mfx = app_id(os.environ, KITS)
+        if _is_machlator_launch(args):
+            if "GAMESCOPE_WSI_DISABLE_HDR" not in os.environ:
+                os.environ.setdefault("GAMESCOPE_WSI_DISABLE_HDR", "1")
+                log("Machlator launch: set GAMESCOPE_WSI_DISABLE_HDR=1 (avoid Gamescope HDR10 swapchain black screen)", aid_mfx)
         mfx = metalfx_env(aid_mfx)
         if mfx and _is_windows_launch(args):
             log(f"MetalFX kit ignored for Windows/Proton launch ({aid_mfx}); running Windows plan", aid_mfx)
@@ -803,15 +982,20 @@ def main(argv=None):
         cmd, env = planned
         try:
             gdir = _standby_game_dir(args, env, kits=KITS)
+            aid_p = app_id(env, KITS)
             env = inject_npufg_standby(env, args=args, game_dir=gdir, kits=KITS, vela_active=True)
-            env = apply_anti_lag_env(env, appid=app_id(env, KITS), kits=KITS, args=args, game_dir=gdir)
+            env = apply_vrs_env(env, appid=aid_p, kits=KITS, args=args, game_dir=gdir)
+            env = inject_npusr_env(env, args=args, game_dir=gdir, kits=KITS)
+            env = apply_anti_lag_env(env, appid=aid_p, kits=KITS, args=args, game_dir=gdir)
             os.execvpe(cmd[0], cmd, env)
         except (OSError, ValueError) as e:
             log(f"overlay launch failed: {e}", app_id(os.environ))
     base_env = dict(os.environ)
     gdir = _standby_game_dir(args, base_env, kits=KITS)
+    aid = app_id(base_env, kits=KITS)
     extra = inject_npufg_standby(base_env, args=args, game_dir=gdir, kits=KITS)
-    aid = app_id(extra, kits=KITS)
+    extra = apply_vrs_env(extra, appid=aid, kits=KITS, args=args, game_dir=gdir)
+    extra = inject_npusr_env(extra, args=args, game_dir=gdir, kits=KITS)
     extra = apply_anti_lag_env(extra, appid=aid, kits=KITS, args=args, game_dir=gdir)
     if not anticheat_blocked(args, extra, game_dir=gdir, kits=KITS) and (
         extra.get("VELA_NPU") == "1"
@@ -821,7 +1005,7 @@ def main(argv=None):
     ):
         extra = inject_no_descriptor_heap(extra)
     for k, v in extra.items():
-        if k in ("VKD3D_CONFIG", "DXVK_CONFIG") or k not in os.environ:
+        if k in ("VKD3D_CONFIG", "DXVK_CONFIG", "VK_ADD_IMPLICIT_LAYER_PATH") or k not in os.environ:
             os.environ[k] = v
     os.execvp(args[0], args)
 

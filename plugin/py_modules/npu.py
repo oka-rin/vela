@@ -210,7 +210,7 @@ def listening_sockets(proc_net_unix="/proc/net/unix", ttl=UNIX_CACHE_TTL):
     now = time.monotonic()
     hit = _UNIX_SOCKETS_CACHE.get(proc_net_unix)
     if proc_net_unix == "/proc/net/unix":
-        if hit and (now - hit[0]) < ttl:
+        if ttl > 0.0 and hit and (now - hit[0]) < ttl:
             return hit[1]
         key = now
     else:
@@ -219,7 +219,7 @@ def listening_sockets(proc_net_unix="/proc/net/unix", ttl=UNIX_CACHE_TTL):
             key = (st.st_mtime_ns, st.st_size)
         except OSError:
             return frozenset()
-        if hit and hit[0] == key:
+        if ttl > 0.0 and hit and hit[0] == key:
             return hit[1]
     socks = set()
     try:
@@ -364,6 +364,43 @@ class Npu:
             pass
         return "auto"
 
+    def _selfcheck_error_code(self, install_mode, raw_err="", rc=None):
+        """Classify a vela-npu.service restart failure into a clean structured code instead of raw systemd text."""
+        err_low = str(raw_err or "").lower()
+        if any(k in err_low for k in ("incorrect password", "sorry, try again", "authentication failure")):
+            return "bad_password"
+        if (self._cdsp_nodes and not cdsp_present(self._cdsp_nodes)) or "fastrpc-cdsp" in err_low:
+            return "no_cdsp"
+        diag = self._read_diag_status(install_mode)
+        diag_err = str(diag.get("last_error") or "").lower()
+        if "0x80000416" in diag_err or "0x80000416" in err_low or "mismatch" in diag_err or "dsp shell" in diag_err:
+            return "dsp_mismatch"
+        if "self-check exit 4" in diag_err or "selfcheck" in diag_err:
+            return "selfcheck_failed"
+        if any(k in diag_err for k in ("fastrpc", "qnn", "backend", "cdsp", "htp")):
+            return "hardware_init"
+        env = _user_systemd_env() if install_mode == "user" else {
+            k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH")
+        }
+        base = ["systemctl", "--user"] if install_mode == "user" else ["systemctl"]
+        try:
+            r_show = subprocess.run(
+                base + ["show", "-p", "ExecMainStatus,Result", "--value", UNIT],
+                capture_output=True, text=True, timeout=4, env=env,
+            )
+            vals = [ln.strip().lower() for ln in (r_show.stdout or "").splitlines() if ln.strip()]
+            if "4" in vals:
+                return "selfcheck_failed"
+            if "2" in vals:
+                return "hardware_init"
+            if "timeout" in vals:
+                return "timeout"
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if "timed out" in err_low or "timeout" in err_low:
+            return "timeout"
+        return "service_failed"
+
     def set_selfcheck_mode(self, mode, password=None):
         """Set or clear FSR4NPUD_SELFCHECK drop-in ('auto' | 'fg_only' | 'off') and restart vela-npu.service."""
         raw = str(mode).strip().lower()
@@ -395,14 +432,23 @@ class Npu:
                     capture_output=True, text=True, timeout=25, env=env,
                 )
                 if r.returncode != 0:
-                    err_low = ((r.stderr or "") + "\n" + (r.stdout or "")).lower()
-                    if "password" in err_low or "sudo" in err_low or r.returncode == 1:
+                    err_txt = (r.stderr or r.stdout or "").strip()
+                    err_low = err_txt.lower()
+                    needs_pw = (
+                        "password" in err_low
+                        or "a terminal is required" in err_low
+                        or "sudo:" in err_low
+                        or not err_low
+                    )
+                    if needs_pw:
                         return {
                             "needs_password": True,
                             "selfcheck_mode": self.get_selfcheck_mode(install_mode),
                             "service": svc,
                         }
-                    raise RuntimeError(((r.stderr or r.stdout or f"sudo exit {r.returncode}").strip())[:160])
+                    code = self._selfcheck_error_code(install_mode, err_txt, r.returncode)
+                    self.log(f"npu: selfcheck mode {want} restart failed ({code}): {err_txt[:200]}")
+                    raise RuntimeError(f"selfcheck_err:{code}")
             else:
                 r = subprocess.run(
                     ["sudo", "-S", "-k", "-p", "", "/bin/sh", "-c", body],
@@ -410,14 +456,19 @@ class Npu:
                     capture_output=True, text=True, timeout=25, env=env,
                 )
                 if r.returncode != 0:
-                    err_low = ((r.stderr or "") + "\n" + (r.stdout or "")).lower()
+                    err_txt = (r.stderr or r.stdout or "").strip()
+                    err_low = err_txt.lower()
                     if "incorrect password" in err_low or "sorry, try again" in err_low or "authentication failure" in err_low:
                         raise RuntimeError("Incorrect sudo password")
-                    raise RuntimeError(((r.stderr or r.stdout or f"sudo exit {r.returncode}").strip())[:160])
+                    code = self._selfcheck_error_code(install_mode, err_txt, r.returncode)
+                    self.log(f"npu: selfcheck mode {want} sudo restart failed ({code}): {err_txt[:200]}")
+                    raise RuntimeError(f"selfcheck_err:{code}")
             self._svc = None
             fresh = self.service(fresh=True)
             if want != "auto" and not fresh.get("fg_running") and not fresh.get("running"):
-                raise RuntimeError(f"vela-npu.service did not restart after changing self-check mode to {want}")
+                code = self._selfcheck_error_code(install_mode)
+                self.log(f"npu: selfcheck mode {want} service did not come up ({code})")
+                raise RuntimeError(f"selfcheck_err:{code}")
             self.log(f"npu: selfcheck mode -> {want} via sudo (fg_only={fresh.get('fg_only')}, running={fresh.get('running')})")
             return {"selfcheck_mode": want, "service": fresh}
 
@@ -441,14 +492,25 @@ class Npu:
         self._svc = None
         fresh = self.service(fresh=True)
         if want != "auto" and r.returncode != 0 and not fresh.get("fg_running") and not fresh.get("running"):
-            err = (r.stderr or r.stdout or f"systemctl exit {r.returncode}").strip()
-            raise RuntimeError(err[:160])
+            err_txt = (r.stderr or r.stdout or f"systemctl exit {r.returncode}").strip()
+            code = self._selfcheck_error_code(install_mode, err_txt, r.returncode)
+            self.log(f"npu: selfcheck mode {want} restart failed ({code}): {err_txt[:200]}")
+            raise RuntimeError(f"selfcheck_err:{code}")
         self.log(f"npu: selfcheck mode -> {want} (fg_only={fresh.get('fg_only')}, running={fresh.get('running')})")
         return {"selfcheck_mode": want, "service": fresh}
 
     # -- the service: installed / running, cached (the panel asks on every refresh)
 
+    def invalidate(self):
+        """Drop all cached NPU service & socket state so the next query reads live OS state."""
+        self._svc = None
+        self._svc_at = 0.0
+        self._unit_err_logged = None
+        _UNIX_SOCKETS_CACHE.pop(self._proc, None)
+
     def service(self, fresh=False):
+        if fresh:
+            self.invalidate()
         now = time.monotonic()
         if self._svc is None or fresh or now - self._svc_at > CACHE_S:
             # 0.8.15: the full FSR 4 graphs only. running = a socket of them listens; installed = one does, or a graph file of
@@ -465,7 +527,25 @@ class Npu:
             gdir = self._user_graph_dir if install_mode == "user" else self._graph_dir
             pdir = os.path.join(self._graph_dir, "packs") if install_mode == "sysext" else (user_pdir if install_mode == "user" else "")
             wpack_active = sysext_wpack if install_mode == "sysext" else (user_wpack if install_mode == "user" else False)
-            anf_wpack = bool(pdir and os.path.isfile(os.path.join(pdir, "anf.wpack")))
+            chip_gdir = self.chip.get("graph_dir") if isinstance(self.chip, dict) else None
+            anf_search_dirs = [d for d in (gdir, chip_gdir) if d]
+            anf_pack_dirs = [
+                d for d in (
+                    pdir,
+                    chip_gdir,
+                    os.path.join(chip_gdir, "packs") if chip_gdir else None,
+                    os.path.join(os.path.dirname(chip_gdir), "packs") if chip_gdir else None,
+                    os.path.join(os.path.dirname(os.path.dirname(chip_gdir)), "packs") if chip_gdir else None,
+                ) if d
+            ]
+            anf_wpack = any(os.path.isfile(os.path.join(d, "anf.wpack")) for d in anf_pack_dirs)
+            anf_bins = [
+                f for f in ANF_FAMILIES
+                if any(os.path.isfile(os.path.join(d, f + ".bin")) for d in anf_search_dirs)
+            ]
+            anf_running = [f for f in ANF_FAMILIES if ("fsr4npud_" + f) in socks]
+            anf_graphs = list(ANF_FAMILIES) if anf_wpack else anf_bins
+            anf_ready = bool(anf_running or anf_bins or (anf_wpack and not running))
             graphs = sysext_graphs or user_graphs
             installed = running or graphs
             # 0.8.21: a graph file of package 14 tells whose unit names apply (user-space install always uses single vela-npu.service)
@@ -498,8 +578,10 @@ class Npu:
                          "k1h450_graph": wpack_active or os.path.isfile(os.path.join(gdir, K1H450_GRAPH)),
                          "up_graph": wpack_active or os.path.isfile(os.path.join(gdir, UP_GRAPH)),
                          "up_running": {o: (s in socks) for o, s in UP_SOCKETS.items()},
-                         "anf_graphs": list(ANF_FAMILIES) if anf_wpack else [f for f in ANF_FAMILIES if os.path.isfile(os.path.join(gdir, f + ".bin"))],
-                         "anf_running": [f for f in ANF_FAMILIES if ("fsr4npud_" + f) in socks],
+                         "anf_graphs": anf_graphs,
+                         "anf_running": anf_running,
+                         "anf_wpack": anf_wpack,
+                         "anf_ready": anf_ready,
                          "anf_check": read_anf_check(self.home),
                          **units, "sizes_graph": sizes_graph,
                          "size_running": {o: (s in socks) for o, s in SIZE_SOCKETS.items()},

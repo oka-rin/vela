@@ -1,5 +1,7 @@
 #!/bin/sh
-# Builds the rootless Vela NPU user bundle, package 47: vela-npu-user-47.tar.zst.
+# Builds the rootless Vela NPU user bundle, package 49: vela-npu-user-49.tar.zst.
+# Changes vs package 48: fsr4npud SIGTERM sig=4 teardown fix, multi-input tensor support (nIn 1..4), runtime FSR4NPUD_HVX_THREADS + auto v73 HVX=2 determinism, and 7 new VWP2 models (QuickSRNet 3x Medium/Large, FastSal-A, RIFE 4.22-lite 320/512, ANVIL-S NoAdd, fused CuNNy-4x32 + RIFE 4.15-lite).
+# Changes vs package 47: Retroid Pocket Duo / Q-7790 (#27) offline HTP prepare fallback + RAII QNN cleanup in vela-npu-compile; fsr4npud preserves FAIL: compiler errors, stops 0x32cb power config recreate spam, covers soc_id 733/757.
 # Changes vs package 46: Retroid Pocket Duo / Q-7790 (732/733/757, qcom,eliza, retroidpocket,duo) spoofs SM8550 (519, HTP v73) to fix QAIRT 2.47 0xfa0 rejection.
 # Changes vs package 45: rife415_lite_320x192_pyr_gs16_b23 default Quality FG model, compile-fork affinity 0-7 + nice 10, fsr4npu_wait M_DONE(S_OK) fix.
 # Changes vs package 44: Q-7790 -> CQ7790S/SM7750 (733) compat + VTCM fallback, SM8650/v75 strict repeatability self-check, fast clean shutdown.
@@ -9,7 +11,7 @@
 set -e
 umask 022
 export LC_ALL=C
-VER=47
+VER=49
 EPOCH=1761955200   # 2025-11-01 00:00 UTC
 export SOURCE_DATE_EPOCH=$EPOCH
 dnf -y -q install tar zstd patchelf binutils >/dev/null 2>&1 || true
@@ -75,8 +77,8 @@ done
 
 # Universal VWP2 packs (on-device compilation for all 4 HTP targets + low4)
 GRAPH_LIST="nf4_k1h nf4_k1h_360 nf4_k1h_450 nf4up_k1h nf4up_k1h_450 nf4up_k1h_360 nf4_exact nf4_k1h_452 nf4up_k1h_452 nf4_k1h_405 nf4up_k1h_405 nf4_k1h_400 nf4up_k1h_400 nf4_k1h_324 nf4up_k1h_324 nf4_k1h_270 nf4up_k1h_270 nf4_k1h_720_1440p"
-SR_LIST="cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_m2x_900_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny8x32_m2x_900_d2s2 cunny4x32_m2x_600_d2s2 cunny8x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny8x32_m15x_800_d2s3 cunny4x32_m2x_720_d2s2 cunny8x32_m2x_720_d2s2 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 cunny8x32_m15x_960_1712_d2s3 cunny_m133x_1080_d2s2 cunny8x32_m133x_1080_d2s2 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m2x_540_qat qsr_m2x_360_qat qsr_m15x_720 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast"
-FG_LIST="mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 rife425_lite_288x160_pyr_gs16_b34 rife415_lite_320x192_pyr_gs16_b23 rife415_lite_288x160_pyr_gs16_b23 rife415_lite_256x160_pyr_gs16_b23 rife415_lite_224x128_pyr_gs16_b23 rife415_lite_448x256_pyr_gs16_b23 rife415_lite_576x320_pyr_gs16_b23"
+SR_LIST="cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_m2x_900_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny8x32_m2x_900_d2s2 cunny4x32_m2x_600_d2s2 cunny8x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny8x32_m15x_800_d2s3 cunny4x32_m2x_720_d2s2 cunny8x32_m2x_720_d2s2 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 cunny8x32_m15x_960_1712_d2s3 cunny_m133x_1080_d2s2 cunny8x32_m133x_1080_d2s2 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m2x_540_qat qsr_m2x_360_qat qsr_m15x_720 qsr_m15x_720_v2 qsr_m3x_360_d2s3 qsr_l3x_360_d2s3 sesr_m11_540_d2s2_fast fastsal_a_256x144"
+FG_LIST="mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 rife425_lite_288x160_pyr_gs16_b34 rife415_lite_320x192_pyr_gs16_b23 rife415_lite_288x160_pyr_gs16_b23 rife415_lite_256x160_pyr_gs16_b23 rife415_lite_224x128_pyr_gs16_b23 rife415_lite_448x256_pyr_gs16_b23 rife415_lite_576x320_pyr_gs16_b23 rife422_lite_320x192_gs16 rife422_lite_512x288_gs16 anvil_s_544_noadd fused_c4x32_rife415_540"
 FG_ALIASES="rife425_lite_288x160_pyr_gs16 rife425_lite_256x160_pyr_gs16 rife415_lite_288x160_pyr_gs16 rife415_lite_256x160_pyr_gs16"
 ANF_LIST="anf360s32 anf480s32 anf540s32 anf648s32 anf720s32"
 
@@ -97,11 +99,11 @@ echo "$QLIC_FILES" | while read -r sha src dst; do
 done
 
 cat > "$T/licenses/README.txt" <<R
-Vela NPU rootless user bundle, package $VER (Vela v0.34.1).
+Vela NPU rootless user bundle, package $VER (Vela v0.35.0).
 Installed into ~/.local/share/vela/npu/ with a systemd user service (~/.config/systemd/user/vela-npu.service).
 Uses OS-provided cdsprpcd.service, libcdsprpc.so.1, and DSP shell (/usr/share/hexagon-dsp/..., fastrpc_shell_unsigned_3, libc++.so.1, libc++abi.so.1).
 Qualcomm AI Engine Direct SDK runtime $QAIRT_VER, redistributed unmodified (19 files: 7 host libs incl. libQnnHtpPrepare.so + 12 HTP skels for V73/V75/V79/V81).
-Universal VWP2 packs (packs/*.wpack) compile on-device via bin/vela-npu-compile into ~/.cache/vela-npu/ for any HTP target and low4 fallback.
+Universal VWP2 packs (packs/*.wpack, 68 canonical models) compile on-device via bin/vela-npu-compile into ~/.cache/vela-npu/ for any HTP target and low4 fallback (FSR 4.1.1 MIT AMD; ANF Qualcomm; CuNNy LGPL-3.0; QuickSRNet Medium/Large & SESR BSD-3-Clause Qualcomm; FastSal-A Apache-2.0; Practical-RIFE v4.15/4.22/4.25-lite MIT; ANVIL-S MIT; mlfi_* MIT AMD).
 Licence: Qualcomm AI Stack License (Qualcomm-AI-Stack-LICENSE.pdf) and QNN_NOTICE.txt, unchanged. Distributed only as part of Vela.
 fsr4npud and vela-npu-compile: GPL-3.0-or-later with an additional permission (GPL-3.0 section 7) to link with and load the Qualcomm AI Engine Direct runtime.
 NOT in this bundle: cdsprpcd, libcdsprpc.so*, libcdsp_default_listener.so*, fastrpc_shell_unsigned_3, libc++.so.1, libc++abi.so.1.

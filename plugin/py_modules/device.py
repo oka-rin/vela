@@ -121,7 +121,7 @@ def policy(dev, v79_dirs=V79_DIRS, v81_dirs=None, v75_dirs=None):
         v75_dirs = V75_DIRS if v79_dirs is V79_DIRS else ()
     soc = dev.get("soc")
     if soc == Q7790:
-        return {"npu": True, "npu_graphs": "v73", "fsr4": True, "fsr4fast": True, "anf": False, "anf_check": False,
+        return {"npu": True, "npu_graphs": "v73", "fsr4": True, "fsr4fast": True, "anf": True, "anf_check": False,
                 "unavailable": [], "note": "Retroid Pocket Duo (Dragonwing Q-7790): experimental HTP v73 support"}
     if soc == SM8550:
         return {"npu": True, "npu_graphs": "v73", "fsr4": True, "fsr4fast": True, "anf": True, "anf_check": False,
@@ -136,7 +136,8 @@ def policy(dev, v79_dirs=V79_DIRS, v81_dirs=None, v75_dirs=None):
     if soc == SM8750:
         d = v79_graphs(v79_dirs)
         if d:
-            return {"npu": True, "npu_graphs": "v79", "graph_dir": d, "fsr4": True, "fsr4fast": True, "unavailable": [], "note": None}
+            return {"npu": True, "npu_graphs": "v79", "graph_dir": d, "fsr4": True, "fsr4fast": True,
+                    "anf": True, "anf_check": False, "unavailable": [], "note": None}
         un = ["NPU: no FSR 4 graphs for the Snapdragon 8 Elite (Hexagon v79)",
               "FSR 4 Fast: tuned for the Adreno 740 and the v73 NPU"]
         return {"npu": False, "npu_graphs": None, "fsr4": True, "fsr4fast": False, "unavailable": un,
@@ -144,7 +145,8 @@ def policy(dev, v79_dirs=V79_DIRS, v81_dirs=None, v75_dirs=None):
     if soc == SM8850:
         d = v79_graphs(v81_dirs)
         if d:
-            return {"npu": True, "npu_graphs": "v81", "graph_dir": d, "fsr4": True, "fsr4fast": True, "unavailable": [], "note": None}
+            return {"npu": True, "npu_graphs": "v81", "graph_dir": d, "fsr4": True, "fsr4fast": True,
+                    "anf": True, "anf_check": False, "unavailable": [], "note": None}
         return {"npu": True, "npu_graphs": "v73", "fsr4": True, "fsr4fast": True, "unavailable": [], "note": None}
     name = dev.get("machine") or dev.get("gpu") or "unknown chip"
     return {"npu": False, "npu_graphs": None, "fsr4": False, "fsr4fast": False,
@@ -161,6 +163,10 @@ def refresh(owner, v79_dirs=V79_DIRS, v81_dirs=None, log=None, v75_dirs=None):
         return False
     owner.chip = pol
     owner.npu.chip = pol
+    if hasattr(owner.npu, "invalidate"):
+        owner.npu.invalidate()
+    elif hasattr(owner.npu, "_svc"):
+        owner.npu._svc = None
     if getattr(owner, "npu_extra", None) is not None:
         owner.npu_extra.chip = pol
     if log:

@@ -144,6 +144,11 @@ PROFILES = {
     "4459100": {"name": "Resident Evil Requiem", "fresh_views": True, "ini": {("Spoofing", "Dxgi"): "false"}},
     # PRAGMATA (RE Engine, DX12): same handle-reuse class as RE Requiem (VELA-8748MF).
     "3357650": {"name": "PRAGMATA", "fresh_views": True, "ini": {("Spoofing", "Dxgi"): "false"}},
+    # Onimusha: Way of the Sword (RE Engine, DX12): same handle-reuse class as RE Requiem / PRAGMATA (VELA-NW4ZF3).
+    "2638890": {"name": "Onimusha: Way of the Sword", "fresh_views": True, "ini": {("Spoofing", "Dxgi"): "false"}},
+    # Dead Space (2023, Frostbite, DX12): fresh external Vulkan views avoid stale image views
+    # when Frostbite reuses resource handles across scene/resolution transitions (VELA-K26D6E).
+    "1693980": {"name": "Dead Space", "fresh_views": True},
 }
 
 
@@ -173,6 +178,8 @@ EXES = {
     "re9.exe": "4459100",
     "pragmata.exe": "3357650",
     "pragmata_demo.exe": "3357650",
+    "onimushawots.exe": "2638890",
+    "dead space.exe": "1693980",
 }
 _SHORTCUTS = {}  # shortcut appid -> the Steam appid whose profile it uses (set by every scan of the shortcut)
 

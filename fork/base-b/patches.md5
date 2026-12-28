@@ -79,3 +79,5 @@ b9c459403718a5c2a45d7b72d6cc76ba *0075-v0.26-fix-FSR4-dynamic-res-resource-size-
 e5b18257be2136f2acdc84cebf3bc6c9 *0078-DXGI-spoof-keep-it-on-for-unreliable-ARM64EC-caller-names.patch
 d1be10ea7bf29c817391fb20ec6a0b33 *0079-VK-hand-back-drop-the-0-parameter-dummy-root-signature.patch
 2585ccd8595b9c1077758595a31c435f *0080-fsr4-scope-external-views-to-dispatch.patch
+a4b98a7521f465c660d9ac8438edbaba *0081-vela-npu-debounce-and-drs-ratio-override.patch
+bff54469634506ff43d325aa1e170020 *0082-vela-closed-loop-auto-drs.patch

@@ -31,8 +31,10 @@ enum : uint32_t {
     QNN_COMMON_ERROR_SYSTEM_COMMUNICATION_FATAL = 1011,
     QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1 = 1,
     QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2 = 2,
+    QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_3 = 3,
     QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1 = 1,
     QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_2 = 2,
+    QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_3 = 3,
     QNN_DEVICE_PLATFORM_INFO_VERSION_1 = 1,
     QNN_DEVICE_HARDWARE_DEVICE_INFO_VERSION_1 = 1,
     QNN_DATATYPE_INT_32 = 0x0032,
@@ -181,8 +183,10 @@ struct QnnContext_Config_t {
 enum : uint32_t {
     QNN_CONTEXT_CONFIG_OPTION_CUSTOM = 0,
     QNN_CONTEXT_CONFIG_UNDEFINED = 0x7FFFFFFF,
+    QNN_HTP_CONTEXT_CONFIG_OPTION_REGISTER_MULTI_CONTEXTS = 2,
     QNN_HTP_CONTEXT_CONFIG_OPTION_SHARE_RESOURCES = 5,
     QNN_HTP_CONTEXT_CONFIG_OPTION_PREPARE_ONLY = 7,
+    QNN_HTP_CONTEXT_CONFIG_OPTION_INIT_ACCELERATION = 8,
     QNN_HTP_CONTEXT_CONFIG_OPTION_SHARE_RESOURCES_OPTIMIZATION_TYPE = 10,
     QNN_HTP_CONTEXT_CONFIG_OPTION_UNKNOWN = 0x7FFFFFFF,
     SEQUENTIAL_WITHOUT_VA_OPTIMIZATION = 1,
@@ -199,21 +203,58 @@ enum : uint32_t {
     QNN_GRAPH_CONFIG_OPTION_CUSTOM = 0,
     QNN_GRAPH_CONFIG_OPTION_UNDEFINED = 0x7FFFFFFF,
     QNN_HTP_GRAPH_OPTIMIZATION_TYPE_FINALIZE_OPTIMIZATION_FLAG = 3,
+    QNN_HTP_GRAPH_OPTIMIZATION_TYPE_ENABLE_SLC_ALLOCATOR = 7,
     QNN_HTP_GRAPH_OPTIMIZATION_TYPE_UNKNOWN = 0x7fffffff,
     QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION = 1,
     QNN_HTP_GRAPH_CONFIG_OPTION_VTCM_SIZE = 3,
     QNN_HTP_GRAPH_CONFIG_OPTION_NUM_HVX_THREADS = 6,
     QNN_HTP_GRAPH_CONFIG_OPTION_FINALIZE_CONFIG = 7,
     QNN_HTP_GRAPH_CONFIG_OPTION_UNKNOWN = 0x7fffffff,
+    QNN_SYSTEM_CONTEXT_HTP_HW_INFO_BLOB_VERSION_V1 = 0x01,
+    QNN_SYSTEM_CONTEXT_HTP_GRAPH_INFO_BLOB_VERSION_V1 = 0x01,
+};
+
+struct QnnHtpContext_GroupRegistration_t {
+    Qnn_ContextHandle_t firstGroupHandle;
+    uint64_t maxSpillFillBuffer;
 };
 
 struct QnnHtpContext_CustomConfig_t {
     uint32_t option;
     union {
+        QnnHtpContext_GroupRegistration_t groupRegistration;
         bool shareResources;
         bool isPrepareOnly;
+        bool initAcceleration;
         uint32_t shareResOptType;
         uint64_t reserved[2];
+    };
+};
+
+struct QnnHtpSystemContext_HwBlobInfoV1_t {
+    uint32_t graphListIndex;
+    uint64_t spillFillBufferSize;
+};
+
+struct QnnHtpSystemContext_HwBlobInfo_t {
+    uint32_t version;
+    union {
+        QnnHtpSystemContext_HwBlobInfoV1_t contextBinaryHwInfoBlobV1_t;
+    };
+};
+
+struct QnnHtpSystemContext_GraphBlobInfoV1_t {
+    uint64_t spillFillBufferSize;
+    uint32_t vtcmSize;
+    uint32_t optimizationLevel;
+    uint8_t htpDlbc;
+    uint64_t numHvxThreads;
+};
+
+struct QnnHtpSystemContext_GraphBlobInfo_t {
+    uint32_t version;
+    union {
+        QnnHtpSystemContext_GraphBlobInfoV1_t contextBinaryGraphBlobInfoV1;
     };
 };
 
@@ -556,7 +597,7 @@ typedef struct {
     Qnn_ErrorHandle_t (*contextFree)(Qnn_ContextHandle_t context, Qnn_ProfileHandle_t profile);
     Qnn_ErrorHandle_t (*graphCreate)(Qnn_ContextHandle_t contextHandle, const char *graphName, const QnnGraph_Config_t **config, Qnn_GraphHandle_t *graphHandle);
     void (*graphCreateSubgraph)(void);
-    void (*graphSetConfig)(void);
+    Qnn_ErrorHandle_t (*graphSetConfig)(Qnn_GraphHandle_t graphHandle, const QnnGraph_Config_t **config);
     Qnn_ErrorHandle_t (*graphAddNode)(Qnn_GraphHandle_t graphHandle, Qnn_OpConfig_t opConfig);
     Qnn_ErrorHandle_t (*graphFinalize)(Qnn_GraphHandle_t graphHandle, Qnn_ProfileHandle_t profileHandle, Qnn_SignalHandle_t signalHandle);
     Qnn_ErrorHandle_t (*graphRetrieve)(Qnn_ContextHandle_t contextHandle, const char *graphName, Qnn_GraphHandle_t *graphHandle);
@@ -613,8 +654,15 @@ static_assert(offsetof(QnnInterface_ImplV2_36_t, graphExecute) == 21 * sizeof(vo
 static_assert(offsetof(QnnInterface_ImplV2_36_t, memRegister) == 35 * sizeof(void*));
 static_assert(offsetof(QnnInterface_ImplV2_36_t, deviceGetInfrastructure) == 39 * sizeof(void*));
 
+static_assert(sizeof(QnnHtpContext_GroupRegistration_t) == 16);
 static_assert(sizeof(QnnHtpContext_CustomConfig_t) == 24);
+static_assert(offsetof(QnnHtpContext_CustomConfig_t, groupRegistration) == 8);
 static_assert(offsetof(QnnHtpContext_CustomConfig_t, isPrepareOnly) == 8);
+static_assert(offsetof(QnnHtpContext_CustomConfig_t, initAcceleration) == 8);
+static_assert(sizeof(QnnHtpSystemContext_HwBlobInfoV1_t) == 16);
+static_assert(sizeof(QnnHtpSystemContext_HwBlobInfo_t) == 24);
+static_assert(sizeof(QnnHtpSystemContext_GraphBlobInfoV1_t) == 32);
+static_assert(sizeof(QnnHtpSystemContext_GraphBlobInfo_t) == 40);
 static_assert(sizeof(QnnContext_Config_t) == 16);
 static_assert(sizeof(QnnGraph_Config_t) == 16);
 static_assert(sizeof(QnnHtpGraph_CustomConfig_t) == 56);
@@ -628,6 +676,7 @@ static_assert(sizeof(Qnn_Param_t) == 160);
 static_assert(sizeof(Qnn_OpConfigV1_t) == 72);
 static_assert(sizeof(Qnn_OpConfig_t) == 80);
 static_assert(offsetof(QnnInterface_ImplV2_36_t, graphCreate) == 15 * sizeof(void*));
+static_assert(offsetof(QnnInterface_ImplV2_36_t, graphSetConfig) == 17 * sizeof(void*));
 static_assert(offsetof(QnnInterface_ImplV2_36_t, graphAddNode) == 18 * sizeof(void*));
 static_assert(offsetof(QnnInterface_ImplV2_36_t, graphFinalize) == 19 * sizeof(void*));
 static_assert(offsetof(QnnInterface_ImplV2_36_t, tensorCreateGraphTensor) == 24 * sizeof(void*));

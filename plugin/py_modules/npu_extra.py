@@ -62,22 +62,40 @@ SR_GRAPHS = SR_CUNNY_GRAPHS + ("qsr_m2x_540_d2s2.bin", "qsr_m2x_360_d2s2.bin", "
 SR_SOCKETS = SR_CUNNY_SOCKETS + ("fsr4npud_qsr_m2x_540_d2s2", "fsr4npud_qsr_m2x_360_d2s2", "fsr4npud_qsr_m2x_540_qat", "fsr4npud_qsr_m2x_360_qat", "fsr4npud_qsr_m15x_720_v2", "fsr4npud_qsr_m15x_720")
 SR_ULTRA_GRAPHS = ("sesr_m11_540_d2s2_fast.bin", "sesr_xl_540_aimet_c64.bin", "sesr_xl_540.bin", "qsr_l2x_360_qat.bin")
 SR_ULTRA_SOCKETS = ("fsr4npud_sesr_m11_540_d2s2_fast", "fsr4npud_sesr_xl_540_aimet_c64", "fsr4npud_sesr_xl_540", "fsr4npud_qsr_l2x_360_qat")
-SR_MODELS = ("off", "enhance", "cunny", "cunny_hq")
+SR_QSR_M3X_GRAPHS = ("qsr_m3x_360_d2s3.bin", "quicksrnet_medium_3x_360_d2s3.bin")
+SR_QSR_M3X_SOCKETS = ("fsr4npud_qsr_m3x_360_d2s3", "fsr4npud_quicksrnet_medium_3x_360_d2s3")
+SR_QSR_L3X_GRAPHS = (
+    "qsr_l3x_360_d2s3.bin", "qsr_l3x_360_d2s3_3x.bin",
+    "quicksrnet_large_3x_360_d2s3_s9.bin", "quicksrnet_large_3x_360_d2s3.bin",
+)
+SR_QSR_L3X_SOCKETS = (
+    "fsr4npud_qsr_l3x_360_d2s3", "fsr4npud_qsr_l3x_360_d2s3_3x",
+    "fsr4npud_quicksrnet_large_3x_360_d2s3_s9", "fsr4npud_quicksrnet_large_3x_360_d2s3",
+    "fsr4npud_quicksrnet_large_3x_360",
+)
+SR_MODELS = ("off", "enhance", "cunny", "cunny_hq", "qsr_m3x", "qsr_l3x")
 SR_LEGACY_MODES = ("off", "quality", "ultra", "performance", "sesr", "qsr")
-SR_MODES = ("off", "enhance", "cunny", "cunny_hq", "qsr", "sesr", "quality", "ultra", "performance")
+SR_MODES = ("off", "enhance", "cunny", "cunny_hq", "qsr_m3x", "qsr_l3x", "qsr", "sesr", "quality", "ultra", "performance")
 SR_SHARP_LEVELS = (0, 1, 2, 3)
 SR_SHARP_DEFAULT = 0
 SR_DEBLOCK_LEVELS = (0, 1, 2, 3, 4)
 SR_DEBLOCK_DEFAULT = 0
 FG_DEPTH_GUIDE_MODES = ("off", "on", "auto")
 FG_DEPTH_GUIDE_DEFAULT = "off"
+FG_ENGINES = ("auto", "npu", "qcom_bm", "qcom_hybrid")
+FG_ENGINE_DEFAULT = "auto"
+QCOM_BM_SOCS = frozenset({"SM8550", "SM8650", "SM8750", "SM8850", "Q7790"})
+QCOM_BM_AUTO_SOCS = frozenset({"SM8550", "SM8650", "SM8750", "SM8850"})
+VRS_MODES = ("off", "balanced", "performance")
+VRS_MODE_DEFAULT = "off"
 SR_EDGE_AA_LEVELS = (0, 1, 2)
 SR_EDGE_AA_DEFAULT = 0
-SR_IN_RESES = ("auto", "540p", "600p", "720p", "800p", "960p")
+SR_IN_RESES = ("auto", "360p", "540p", "600p", "720p", "800p", "960p")
 SR_IN_RES_DEFAULT = "auto"
-SR_RESOLUTIONS = ("game", "480p", "540p", "600p", "648p", "720p", "800p")
+SR_RESOLUTIONS = ("game", "360p", "480p", "540p", "600p", "648p", "720p", "800p")
 SR_RES_TO_STEAM = {
     "game": "Default",
+    "360p": "640x360",
     "480p": "854x480",
     "540p": "960x540",
     "600p": "960x600",
@@ -241,6 +259,101 @@ def normalize_fg_depth_guide(val):
 def depth_guide_ini(val):
     m = normalize_fg_depth_guide(val)
     return "1" if m == "on" else ("2" if m == "auto" else "0")
+
+
+def normalize_fg_engine(val):
+    """Normalize FrameGen motion engine ('auto', 'npu', 'qcom_bm', 'qcom_hybrid')."""
+    if val is None or isinstance(val, bool):
+        return FG_ENGINE_DEFAULT
+    s = str(val).strip().lower()
+    if s in ("qcom_hybrid", "hybrid", "2"):
+        return "qcom_hybrid"
+    if s in ("qcom_bm", "qcom", "bm", "hw", "1"):
+        return "qcom_bm"
+    if s in ("npu", "rife", "0"):
+        return "npu"
+    if s == "auto":
+        return "auto"
+    return FG_ENGINE_DEFAULT
+
+
+def _chip_soc_gpu(chip=None, dev=None):
+    soc = ""
+    gpu = ""
+    if isinstance(dev, dict):
+        soc = str(dev.get("soc") or "").strip().upper()
+        gpu = str(dev.get("gpu") or "").strip().lower()
+    if isinstance(chip, dict):
+        if not soc:
+            soc = str(chip.get("soc") or "").strip().upper()
+        if not gpu:
+            gpu = str(chip.get("gpu") or "").strip().lower()
+    return soc, gpu
+
+
+def qcom_bm_supported(chip=None, dev=None):
+    """True on Qualcomm Adreno GPUs that support hardware motion assist (SM8550/SM8650/SM8750/SM8850/Q7790)."""
+    soc, gpu = _chip_soc_gpu(chip, dev)
+    if soc:
+        return soc in QCOM_BM_SOCS
+    if gpu:
+        return any(g in gpu for g in ("adreno 740", "adreno 750", "adreno 830", "adreno 840", "adreno 722"))
+    if isinstance(chip, dict):
+        return bool(chip.get("npu") and chip.get("npu_graphs") in ("v73", "v75", "v79", "v81"))
+    return False
+
+
+def qcom_bm_auto_supported(chip=None, dev=None):
+    """True on Adreno 740/750/830/840 (SM8550/SM8650/SM8750/SM8850) where auto mode prefers qcom_bm when stacked with NPU SR."""
+    soc, gpu = _chip_soc_gpu(chip, dev)
+    if soc:
+        return soc in QCOM_BM_AUTO_SOCS
+    if gpu:
+        return any(g in gpu for g in ("adreno 740", "adreno 750", "adreno 830", "adreno 840"))
+    if isinstance(chip, dict):
+        note = str(chip.get("note") or "").lower()
+        if "q-7790" in note or "duo" in note:
+            return False
+        return bool(chip.get("npu") and chip.get("npu_graphs") in ("v73", "v75", "v79", "v81"))
+    return False
+
+
+def resolve_fg_engine(engine, sr="off", chip=None, dev=None):
+    """Resolve effective live INI `engine=` ('npu', 'qcom_bm', 'qcom_hybrid').
+    In 'auto' mode, picks 'qcom_bm' when Universal NPU Upscaler is stacked with FG on supported Adreno 740/750/830/840,
+    and 'npu' otherwise."""
+    eng = normalize_fg_engine(engine)
+    if eng != "auto":
+        return eng
+    sr_m, _ = normalize_sr_state(sr)
+    if sr_m not in ("off", "enhance") and qcom_bm_auto_supported(chip, dev):
+        return "qcom_bm"
+    return "npu"
+
+
+def normalize_vrs_mode(val):
+    """Normalize Smart Shading (Vela-VRS) mode ('off', 'balanced', 'performance')."""
+    if val is None:
+        return VRS_MODE_DEFAULT
+    if isinstance(val, bool):
+        return "balanced" if val else "off"
+    if isinstance(val, int):
+        if val == 1:
+            return "balanced"
+        if val >= 2:
+            return "performance"
+        return "off"
+    s = str(val).strip().lower()
+    if s in ("1", "balanced", "bal", "on", "true"):
+        return "balanced"
+    if s in ("2", "performance", "perf", "high"):
+        return "performance"
+    return "off"
+
+
+def vrs_mode_ini(val):
+    m = normalize_vrs_mode(val)
+    return 1 if m == "balanced" else (2 if m == "performance" else 0)
 
 
 def detect_streaming_app(name=None, install_dir=None, launch_options=None):
@@ -624,7 +737,7 @@ def _is_orphaned_wine_helper(proc, pid):
 
 def running_layer_state(appid, proc="/proc", check_maps=True):
     """Inspect /proc/<pid>/environ (and optionally /proc/<pid>/maps) of running processes for `appid` to see whether the FG / SR Vulkan layers are attached."""
-    out = {"fg_loaded": False, "fg_live": False, "fg_anti_lag_loaded": False, "sr_mode": "off", "sr_live": False, "sr_standby": False, "pid": None}
+    out = {"fg_loaded": False, "fg_live": False, "fg_anti_lag_loaded": False, "vrs_armed": False, "sr_mode": "off", "sr_live": False, "sr_standby": False, "pid": None}
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
@@ -644,6 +757,7 @@ def running_layer_state(appid, proc="/proc", check_maps=True):
                 ks = k.decode("utf-8", "ignore")
                 if ks in ("STEAM_COMPAT_APP_ID", "SteamAppId", "SteamGameId", "STEAM_COMPAT_DATA_PATH",
                           "VELA_NPUFG", "DISABLE_VELA_NPUFG", "VELA_NPUFG_LIVE_FILE", "VELA_ANTI_LAG",
+                          "VELA_VRS",
                           "VELA_NPUSR", "DISABLE_VELA_NPUSR", "VELA_NPUSR_15X", "VELA_NPUSR_ULTRA",
                           "VELA_NPUSR_MODEL", "VELA_NPUSR_RES", "VELA_NPUSR_LIVE_FILE"):
                     env[ks] = v.decode("utf-8", "ignore")
@@ -653,6 +767,9 @@ def running_layer_state(appid, proc="/proc", check_maps=True):
             continue
         if out["pid"] is None:
             out["pid"] = pid
+        vrs_env = str(env.get("VELA_VRS") or "").strip().lower()
+        if vrs_env and vrs_env not in ("0", "off", "false"):
+            out["vrs_armed"] = True
         if env.get("VELA_NPUFG") == "1" and env.get("DISABLE_VELA_NPUFG") != "1":
             out["fg_loaded"] = True
             if env.get("VELA_NPUFG_LIVE_FILE"):
@@ -682,7 +799,87 @@ def running_layer_state(appid, proc="/proc", check_maps=True):
 
 _LSFG_ENVS = {"ENABLE_LSFG", "LSFG_PROCESS", "LSFG_MULTIPLIER", "LSFG_FLOW_SCALE"}
 _LSFG_BINS = {"lsfg", "lsfg-vk", ".lsfg-arm64", "lsfg-arm64"}
+_ARMADA_FG_ENVS = {"GAMESCOPE_FRAME_GENERATION", "ARMADA_FRAME_GENERATION", "ARMADA_FG"}
+_ARMADA_PERF_STATE_PATH = "/run/armada/perf-state.json"
 _RX_MH_FPS = re.compile(r"(?:^|[,\s])fps_limit\s*=\s*([0-9]+)")
+
+
+def _ensure_live_dir(path):
+    """Create /tmp/vela-live with world-writable sticky permissions (01777) when running as root so uid-1000 games can write status/log files."""
+    os.makedirs(path, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(path, 0o1777)
+        except OSError:
+            pass
+
+
+def _chmod_world_read(path):
+    if os.name == "posix":
+        try:
+            os.chmod(path, 0o644)
+        except OSError:
+            pass
+
+
+def _entry_fg_flag(entry):
+    """Extract an explicit boolean frameGeneration / frame_generation setting from a game-tweaks dict, or None."""
+    if not isinstance(entry, dict):
+        return None
+    for key in ("frameGeneration", "frame_generation"):
+        if key in entry and isinstance(entry[key], bool):
+            return entry[key]
+        if key in entry and isinstance(entry[key], (int, str)):
+            s = str(entry[key]).strip().lower()
+            if s in ("1", "true", "on", "yes"):
+                return True
+            if s in ("0", "false", "off", "no"):
+                return False
+    return None
+
+
+def _read_armada_compositor_fg(home=None, appid=None, perf_state_path=_ARMADA_PERF_STATE_PATH, running=False):
+    """True when ArmadaOS PR #1210 Gamescope compositor Frame Generation is enabled in game-tweaks.json or live perf-state.json."""
+    aid = str(appid) if appid not in (None, "") else None
+    if home:
+        tw_path = os.path.join(home, ".config", "armada", "game-tweaks.json")
+        try:
+            with open(tw_path, encoding="utf-8", errors="replace") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            game_val = None
+            if aid:
+                games = data.get("games")
+                if isinstance(games, dict) and aid in games:
+                    game_val = _entry_fg_flag(games.get(aid))
+                if game_val is None and aid in data:
+                    game_val = _entry_fg_flag(data.get(aid))
+            if game_val is not None:
+                if game_val:
+                    return True
+                # Explicit per-game false overrides global true unless live perf-state explicitly enables it
+                if not running:
+                    return False
+            else:
+                for gkey in ("global", "default"):
+                    gv = _entry_fg_flag(data.get(gkey))
+                    if gv:
+                        return True
+    if perf_state_path:
+        try:
+            with open(perf_state_path, encoding="utf-8", errors="replace") as f:
+                ps = json.load(f)
+        except (OSError, ValueError):
+            ps = None
+        if isinstance(ps, dict):
+            if _entry_fg_flag(ps) is True:
+                return True
+            for sub in ("override", "effective", "compositor"):
+                if _entry_fg_flag(ps.get(sub)) is True:
+                    return True
+    return False
 
 
 def _before_cmd_words(launch_options):
@@ -734,19 +931,23 @@ def _read_mangohud_fps_limit(before_words, home=None):
     return 0
 
 
-def detect_conflicts(launch_options, sr="off", fg=False, home=None):
-    """Detect known conflicting launch options / external FPS limiters for Universal NPU Upscale (sr) and FrameGen (fg)."""
-    if not launch_options or (sr == "off" and not fg):
+def detect_conflicts(launch_options, sr="off", fg=False, home=None, appid=None,
+                     perf_state_path=_ARMADA_PERF_STATE_PATH, running=False):
+    """Detect known conflicting launch options / external FPS limiters / ArmadaOS compositor FG for Universal NPU Upscale (sr) and FrameGen (fg)."""
+    if sr == "off" and not fg:
         return []
-    before = _before_cmd_words(launch_options)
+    before = _before_cmd_words(launch_options) if launch_options else []
     out = []
 
     if fg:
         rp6 = []
+        armada_fg_toks = []
         for tok in before:
             name, val = _env_val(tok)
             if name == "RP6FG" and val not in ("", "0", "false", "False"):
                 rp6.append(tok)
+            elif name in _ARMADA_FG_ENVS and val not in ("", "0", "false", "False", "off", "Off"):
+                armada_fg_toks.append(tok)
         if rp6:
             out.append({
                 "id": "rp6fg",
@@ -754,6 +955,14 @@ def detect_conflicts(launch_options, sr="off", fg=False, home=None):
                 "title": "RP6FG=1",
                 "detail": "Armada FrameGen (RP6FG=1) is in launch options. Stacking two frame generators halves base FPS (e.g. 15 FPS on 60 Hz).",
                 "tokens": rp6,
+            })
+        if armada_fg_toks or _read_armada_compositor_fg(home=home, appid=appid, perf_state_path=perf_state_path, running=running):
+            out.append({
+                "id": "armada_compositor_fg",
+                "scope": "fg",
+                "title": "Armada Frame Generation",
+                "detail": "ArmadaOS built-in frame generation is turned on. Turn off one of the two so frames are not generated twice.",
+                "tokens": armada_fg_toks,
             })
 
     lsfg_toks = []
@@ -818,7 +1027,8 @@ def detect_conflicts(launch_options, sr="off", fg=False, home=None):
 class NpuExtra:
     def __init__(self, assets_dir, home, settings_dir, log=print, proc_net_unix="/proc/net/unix",
                  graph_dir=npu.GRAPH_DIR, chip=None, live_dir=LIVE_DIR, proc_root="/proc",
-                 service_ok=None, fg_service_ok=None):
+                 service_ok=None, fg_service_ok=None, perf_state_path=_ARMADA_PERF_STATE_PATH,
+                 dev=None):
         self.assets = assets_dir
         self.home = home
         self.dir = os.path.join(settings_dir, "npu_extra")
@@ -827,10 +1037,12 @@ class NpuExtra:
         self._proc = proc_net_unix
         self._graph_dir = graph_dir
         self.chip = chip
+        self.dev = dev
         self._live_dir = live_dir
         self._proc_root = proc_root
         self._service_ok = service_ok
         self._fg_service_ok = fg_service_ok
+        self._perf_state_path = perf_state_path
         self._rt_cache = {}  # appid -> (ts, pid, rt_dict) for real /proc mid-game zero-overhead caching
 
     def _socks(self):
@@ -878,6 +1090,19 @@ class NpuExtra:
 
     def _has_pack(self, pack_name):
         return any(os.path.isfile(os.path.join(d, pack_name)) for d in self._pack_dirs())
+
+    def _pack_contains_any(self, pack_name, needles):
+        """Return True iff `pack_name` exists and its header/table contains any of the ASCII byte needles."""
+        for d in self._pack_dirs():
+            p = os.path.join(d, pack_name)
+            try:
+                with open(p, "rb") as f:
+                    head = f.read(65536)
+            except OSError:
+                continue
+            if any(n in head for n in needles):
+                return True
+        return False
 
     # -- availability (layer files in plugin + graphs / sockets in NPU package 21+)
 
@@ -954,6 +1179,22 @@ class NpuExtra:
             return True
         return any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in SR_ULTRA_GRAPHS)
 
+    def sr_qsr_m3x_installed(self):
+        socks = self._socks()
+        if any(s in socks for s in SR_QSR_M3X_SOCKETS):
+            return True
+        if any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in SR_QSR_M3X_GRAPHS):
+            return True
+        return self._pack_contains_any("sr.wpack", (b"qsr_m3x", b"quicksrnet_medium_3x"))
+
+    def sr_qsr_l3x_installed(self):
+        socks = self._socks()
+        if any(s in socks for s in SR_QSR_L3X_SOCKETS):
+            return True
+        if any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in SR_QSR_L3X_GRAPHS):
+            return True
+        return self._pack_contains_any("sr.wpack", (b"qsr_l3x", b"quicksrnet_large_3x"))
+
     def sr_ready(self):
         return self._chip_ok() and self._svc_ok() and self.sr_layer_found() and self.sr_installed()
 
@@ -966,6 +1207,15 @@ class NpuExtra:
     def sr_ultra_ready(self):
         return self._chip_ok() and self._svc_ok() and self.sr_layer_found() and self.sr_ultra_installed()
 
+    def sr_qsr_m3x_ready(self):
+        return self._chip_ok() and self._svc_ok() and self.sr_layer_found() and self.sr_qsr_m3x_installed()
+
+    def sr_qsr_l3x_ready(self):
+        return self._chip_ok() and self._svc_ok() and self.sr_layer_found() and self.sr_qsr_l3x_installed()
+
+    def fg_engine_supported(self):
+        return qcom_bm_supported(self.chip, self.dev)
+
     def sr_models(self):
         """Return list of Universal NPU SR / Enhance models available for selection on this device."""
         models = [
@@ -974,6 +1224,10 @@ class NpuExtra:
         ]
         if self.sr_cunny_hq_installed():
             models.append({"id": "cunny_hq", "name": "CuNNy Quality", "tag": "Best quality · ~3.3 ms", "ready": self.sr_cunny_hq_ready()})
+        if self.sr_qsr_m3x_installed():
+            models.append({"id": "qsr_m3x", "name": "3x Fast", "tag": "360p -> 1080p · ~1.3 ms", "ready": self.sr_qsr_m3x_ready()})
+        if self.sr_qsr_l3x_installed():
+            models.append({"id": "qsr_l3x", "name": "3x Quality", "tag": "360p -> 1080p · Sharp", "ready": self.sr_qsr_l3x_ready()})
         return models
 
     def fg_ready(self):
@@ -1035,7 +1289,8 @@ class NpuExtra:
     def write_live_fg(self, appid, on, mult=2, cap=0, quality=FG_QUALITY_DEFAULT, lowfps_guard=True, target_fps=0,
                       overlay=0, latency=FG_LATENCY_DEFAULT, reflex=True, crt_beam=False, hud_auto=False,
                       hud_offset=0, hud_debug=False, crop_4x3="auto", hw_pacing="auto", compare=0,
-                      depth_guide=FG_DEPTH_GUIDE_DEFAULT):
+                      depth_guide=FG_DEPTH_GUIDE_DEFAULT, fg_engine=FG_ENGINE_DEFAULT, sr="off",
+                      vrs_mode=VRS_MODE_DEFAULT, write_vrs_when_off=False):
         path = self.live_fg_path(appid)
         m = normalize_fg_mult(mult)
         c = normalize_fg_cap(cap)
@@ -1053,10 +1308,12 @@ class NpuExtra:
         hwp = auto_tri_ini(hw_pacing)
         cmp_v = normalize_compare(compare)
         dg = depth_guide_ini(depth_guide)
+        eng = resolve_fg_engine(fg_engine, sr=sr, chip=self.chip, dev=self.dev)
+        vrs_n = vrs_mode_ini(vrs_mode)
         if tfps > 0 and c > 0:
             c = 0
         try:
-            os.makedirs(self._live_dir, exist_ok=True)
+            _ensure_live_dir(self._live_dir)
             tmp = path + ".new"
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(f"fg={1 if on else 0}\n")
@@ -1068,6 +1325,9 @@ class NpuExtra:
                     f.write(f"target_fps={tfps}\n")
                     f.write(f"overlay={ov}\n")
                     f.write(f"fg_latency={lat}\n")
+                    f.write(f"gffe_hist={1 if lat == 'zerolag' else 0}\n")
+                    f.write(f"engine={eng}\n")
+                    f.write(f"vrs={vrs_n}\n")
                     f.write(f"reflex={rfx}\n")
                     f.write(f"crt_beam={crt}\n")
                     f.write(f"hud_auto={ha}\n")
@@ -1077,6 +1337,9 @@ class NpuExtra:
                     f.write(f"hw_pacing={hwp}\n")
                     f.write(f"compare={cmp_v}\n")
                     f.write(f"depth_guide={dg}\n")
+                elif vrs_n > 0 or write_vrs_when_off:
+                    f.write(f"vrs={vrs_n}\n")
+            _chmod_world_read(tmp)
             os.replace(tmp, path)
             return True
         except OSError as e:
@@ -1085,7 +1348,7 @@ class NpuExtra:
 
     def write_live_sr(self, appid, mode, res="auto", temporal=False, sharp=SR_SHARP_DEFAULT,
                       in_res=SR_IN_RES_DEFAULT, edge_aa=SR_EDGE_AA_DEFAULT, compare=0,
-                      deblock=SR_DEBLOCK_DEFAULT):
+                      deblock=SR_DEBLOCK_DEFAULT, vrs_mode=VRS_MODE_DEFAULT, write_vrs_when_off=False):
         path = self.live_sr_path(appid)
         m, r = normalize_sr_state(mode, res)
         t_on = 1 if bool(temporal) else 0
@@ -1094,8 +1357,9 @@ class NpuExtra:
         ir = normalize_sr_in_res(in_res)
         cmp_v = normalize_compare(compare)
         db = normalize_sr_deblock(deblock)
+        vrs_n = vrs_mode_ini(vrs_mode)
         try:
-            os.makedirs(self._live_dir, exist_ok=True)
+            _ensure_live_dir(self._live_dir)
             tmp = path + ".new"
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(f"sr={m}\n")
@@ -1107,6 +1371,10 @@ class NpuExtra:
                     f.write(f"in_res={ir}\n")
                     f.write(f"compare={cmp_v}\n")
                     f.write(f"deblock={db}\n")
+                    f.write(f"vrs={vrs_n}\n")
+                elif vrs_n > 0 or write_vrs_when_off:
+                    f.write(f"vrs={vrs_n}\n")
+            _chmod_world_read(tmp)
             os.replace(tmp, path)
             return True
         except OSError as e:
@@ -1114,10 +1382,13 @@ class NpuExtra:
             return False
 
     def ensure_live(self):
-        """Ensure every game with FrameGen or SR enabled has its /tmp/vela-live/*.ini (e.g. after boot or /tmp cleanup)."""
+        """Ensure every game with FrameGen, SR, or VRS enabled has its /tmp/vela-live/*.ini (e.g. after boot or /tmp cleanup)."""
         written = []
         for appid, st in self._all_states().items():
             did = False
+            sr_m, sr_r = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
+            vrs_m = normalize_vrs_mode(st.get("vrs_mode"))
+            fg_eng = normalize_fg_engine(st.get("fg_engine"))
             if st.get("fg"):
                 path = self.live_fg_path(appid)
                 if not os.path.exists(path):
@@ -1137,9 +1408,16 @@ class NpuExtra:
                         hw_pacing=normalize_auto_tri(st.get("fg_hw_pacing")),
                         compare=normalize_compare(st.get("compare")),
                         depth_guide=normalize_fg_depth_guide(st.get("fg_depth_guide")),
+                        fg_engine=fg_eng,
+                        sr=sr_m,
+                        vrs_mode=vrs_m,
                     ):
                         did = True
-            sr_m, sr_r = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
+            elif vrs_m != "off":
+                path = self.live_fg_path(appid)
+                if not os.path.exists(path):
+                    if self.write_live_fg(appid, False, vrs_mode=vrs_m):
+                        did = True
             if sr_m != "off":
                 sr_path = self.live_sr_path(appid)
                 if not os.path.exists(sr_path):
@@ -1150,7 +1428,13 @@ class NpuExtra:
                         edge_aa=normalize_sr_edge_aa(st.get("sr_edge_aa")),
                         compare=normalize_compare(st.get("compare")),
                         deblock=normalize_sr_deblock(st.get("sr_deblock")),
+                        vrs_mode=vrs_m,
                     ):
+                        did = True
+            elif vrs_m != "off":
+                sr_path = self.live_sr_path(appid)
+                if not os.path.exists(sr_path):
+                    if self.write_live_sr(appid, "off", vrs_mode=vrs_m):
                         did = True
             if did:
                 written.append(appid)
@@ -1193,6 +1477,7 @@ class NpuExtra:
             tmp = path + ".upscale-tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(text)
+            _chmod_world_read(tmp)
             os.replace(tmp, path)
             self.log(f"npu_extra: manifest -> {path}")
             return True
@@ -1205,7 +1490,10 @@ class NpuExtra:
         games = self._all_states()
         # Gate SR and FG implicit manifests behind explicit enable_environment vars so Vulkan NEVER loads them into
         # Vela-off or anti-cheat processes.
-        want_sr = self.sr_layer_found() and (self.sr_ready() or any(st.get("sr", "off") != "off" for st in games.values()))
+        want_sr = self.sr_layer_found() and (
+            self.sr_ready()
+            or any(st.get("sr", "off") != "off" or (normalize_vrs_mode(st.get("vrs_mode")) != "off" and not st.get("fg")) for st in games.values())
+        )
         # The FG layer is loaded in standby by vela-launch for games whose FG is enabled; a manifest left
         # behind after the last FG game is turned off makes it load into every Vela game (and can crash
         # games like Enshrouded at swapchain creation). Keep it only while a game actually wants FG.
@@ -1246,7 +1534,11 @@ class NpuExtra:
         st = self.read(appid)
         if not isinstance(st, dict):
             st = {}
-        has_active = bool(st.get("tokens") or st.get("fg") or str(st.get("sr") or "off").lower() != "off")
+        has_active = bool(
+            st.get("tokens") or st.get("fg")
+            or str(st.get("sr") or "off").lower() != "off"
+            or normalize_vrs_mode(st.get("vrs_mode")) != "off"
+        )
         if flag:
             st["anticheat_override"] = True
             self._write(appid, st)
@@ -1285,7 +1577,8 @@ class NpuExtra:
                    sr_edge_aa=SR_EDGE_AA_DEFAULT, fg_anti_lag=False, fg_overlay=0, fg_latency=FG_LATENCY_DEFAULT,
                    fg_reflex=True, fg_crt_beam=False, fg_hud_auto=False, fg_hud_offset=0, fg_hud_debug=False,
                    fg_crop_4x3="auto", fg_hw_pacing="auto", compare=0, sr_deblock=SR_DEBLOCK_DEFAULT,
-                   fg_depth_guide=FG_DEPTH_GUIDE_DEFAULT):
+                   fg_depth_guide=FG_DEPTH_GUIDE_DEFAULT, fg_engine=FG_ENGINE_DEFAULT,
+                   vrs_mode=VRS_MODE_DEFAULT):
         out = []
         sr_m, sr_r = normalize_sr_state(sr, sr_res)
         sh = normalize_sr_sharp(sr_sharp)
@@ -1305,6 +1598,8 @@ class NpuExtra:
         cmp_v = normalize_compare(compare)
         db = normalize_sr_deblock(sr_deblock)
         dg = depth_guide_ini(fg_depth_guide)
+        fe = normalize_fg_engine(fg_engine)
+        vrs_n = vrs_mode_ini(vrs_mode)
         if sr_m != "off":
             out.extend([
                 "ENABLE_GAMESCOPE_WSI=1",
@@ -1335,6 +1630,8 @@ class NpuExtra:
                 or str(self.chip.get("soc") or "").upper() in ("SM8750", "SM8850")
             ):
                 out.append("VELA_FG_HIGH_HTP=1")
+            if fe != "auto":
+                out.append(f"VELA_NPUFG_ENGINE={fe}")
             m = normalize_fg_mult(fg_mult)
             if m == "auto":
                 out.append("VELA_FG_MULT=auto")
@@ -1369,10 +1666,16 @@ class NpuExtra:
             if appid is not None:
                 out.append(f"VELA_NPUFG_LIVE_FILE={self.live_fg_path(appid)}")
                 out.append(f"VELA_NPUFG_LOG_FILE={os.path.join(self._live_dir, f'npufg-{appid}.log')}")
+        if vrs_n > 0:
+            out.append(f"VELA_VRS={vrs_n}")
+            if sr_m == "off" and not fg:
+                out.extend(["VELA_NPUSR=1", "VELA_NPUSR_MODEL=off"])
+                if appid is not None:
+                    out.append(f"VELA_NPUSR_LIVE_FILE={self.live_sr_path(appid)}")
         return out
 
     def tokens_lost(self, appid, launch_options):
-        """True when saved SR/FG state expects VELA_NPUSR=1 / VELA_NPUFG=1 in Steam launch options but they were wiped."""
+        """True when saved SR/FG/VRS state expects VELA_NPUSR=1 / VELA_NPUFG=1 / VELA_VRS= in Steam launch options but they were wiped."""
         if not isinstance(launch_options, str):
             return False
         st = self.read(str(appid))
@@ -1380,12 +1683,15 @@ class NpuExtra:
             return False
         sr_m, _ = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
         fg_on = bool(st.get("fg"))
-        if sr_m == "off" and not fg_on:
+        vrs_n = vrs_mode_ini(st.get("vrs_mode"))
+        if sr_m == "off" and not fg_on and vrs_n == 0:
             return False
         before = set(_before_cmd_words(launch_options))
         if sr_m != "off" and "VELA_NPUSR=1" not in before:
             return True
         if fg_on and "VELA_NPUFG=1" not in before:
+            return True
+        if vrs_n > 0 and not any(tok.startswith("VELA_VRS=") for tok in before):
             return True
         return False
 
@@ -1436,10 +1742,10 @@ class NpuExtra:
 
     @staticmethod
     def clean_orphaned_fg(launch_options):
-        """Strip orphaned VELA_NPUFG* / VELA_FG_* / VELA_ANTI_LAG tokens left in Steam launch options after state drift or removal."""
+        """Strip orphaned VELA_NPUFG* / VELA_FG_* / VELA_ANTI_LAG / VELA_VRS tokens left in Steam launch options after state drift or removal."""
         if not isinstance(launch_options, str):
             return launch_options
-        if "VELA_FG" not in launch_options and "VELA_NPUFG" not in launch_options and "VELA_ANTI_LAG" not in launch_options:
+        if "VELA_FG" not in launch_options and "VELA_NPUFG" not in launch_options and "VELA_ANTI_LAG" not in launch_options and "VELA_VRS" not in launch_options:
             return launch_options
         drop = []
         for tok in _before_cmd_words(launch_options):
@@ -1448,6 +1754,7 @@ class NpuExtra:
                 name == "VELA_NPUFG" or name.startswith("VELA_NPUFG_")
                 or name == "VELA_FG" or name.startswith("VELA_FG_")
                 or name == "VELA_ANTI_LAG"
+                or name == "VELA_VRS"
             ):
                 drop.append(tok)
         return NpuExtra._strip_managed_env(launch_options, drop)
@@ -1460,13 +1767,24 @@ class NpuExtra:
               fg_hud_debug=None, fg_crop_4x3=None, fg_hw_pacing=None, compare=None,
               ac_auto_switch=None, intent_preset=None, last_ac_state=None,
               sr_deblock=None, esports_bypass=None, sr_preset=None, fg_preset=None,
-              fg_depth_guide=None):
-        """Update per-game Universal NPU Upscaler and NPU FrameGen settings + Wave 1-4 live options."""
+              fg_depth_guide=None, fg_engine=None, vrs_mode=None):
+        """Update per-game Universal NPU Upscaler, NPU FrameGen, FrameGen engine, and Smart Shading (VRS) settings."""
         appid = str(appid)
         st = self.read(appid) or {}
         cur_sr, cur_res = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
         if sr is not None and str(sr) not in SR_MODES:
             raise ValueError(f"unknown npu_sr mode {sr}")
+        if fg_engine is not None:
+            if isinstance(fg_engine, bool) or str(fg_engine).strip().lower() not in ("auto", "npu", "rife", "0", "qcom_bm", "qcom", "bm", "hw", "1", "qcom_hybrid", "hybrid", "2"):
+                raise ValueError(f"unknown fg_engine {fg_engine}")
+        if vrs_mode is not None:
+            if isinstance(vrs_mode, bool):
+                pass
+            elif isinstance(vrs_mode, int):
+                if vrs_mode not in (0, 1, 2):
+                    raise ValueError(f"unknown vrs_mode {vrs_mode}")
+            elif str(vrs_mode).strip().lower() not in ("0", "off", "false", "1", "balanced", "bal", "on", "true", "2", "performance", "perf", "high"):
+                raise ValueError(f"unknown vrs_mode {vrs_mode}")
         if sr_res is not None and str(sr_res) not in (*SR_RESOLUTIONS, "auto"):
             raise ValueError(f"unknown npu_sr res {sr_res}")
         if sr_in_res is not None and str(sr_in_res).strip().lower() not in SR_IN_RESES:
@@ -1579,9 +1897,11 @@ class NpuExtra:
         new_crop_4x3 = normalize_auto_tri(st.get("fg_crop_4x3")) if fg_crop_4x3 is None else normalize_auto_tri(fg_crop_4x3)
         new_hw_pacing = normalize_auto_tri(st.get("fg_hw_pacing")) if fg_hw_pacing is None else normalize_auto_tri(fg_hw_pacing)
         new_depth_guide = normalize_fg_depth_guide(st.get("fg_depth_guide")) if fg_depth_guide is None else normalize_fg_depth_guide(fg_depth_guide)
+        new_fg_engine = normalize_fg_engine(st.get("fg_engine")) if fg_engine is None else normalize_fg_engine(fg_engine)
+        new_vrs_mode = normalize_vrs_mode(st.get("vrs_mode")) if vrs_mode is None else normalize_vrs_mode(vrs_mode)
         new_compare = normalize_compare(st.get("compare")) if compare is None else normalize_compare(compare)
         new_ac_auto = bool(st.get("ac_auto_switch", False)) if ac_auto_switch is None else bool(ac_auto_switch)
-        manual_tune = any(x is not None for x in (sr, fg, fg_mult, fg_cap, sr_res, sr_temporal, sr_sharp, fg_quality, sr_in_res, fg_target_fps, fg_crt_beam, sr_deblock, esports_bypass))
+        manual_tune = any(x is not None for x in (sr, fg, fg_mult, fg_cap, sr_res, sr_temporal, sr_sharp, fg_quality, sr_in_res, fg_target_fps, fg_crt_beam, sr_deblock, esports_bypass, fg_engine, vrs_mode))
         if intent_preset is not None:
             new_intent = normalize_intent_preset(intent_preset)
         elif manual_tune:
@@ -1592,7 +1912,7 @@ class NpuExtra:
         fg_manual = any(x is not None for x in (
             fg, fg_mult, fg_cap, fg_quality, fg_target_fps, fg_latency, fg_crt_beam, esports_bypass,
             fg_anti_lag, fg_reflex, fg_hud_auto, fg_hud_offset, fg_hud_debug, fg_crop_4x3, fg_hw_pacing,
-            fg_depth_guide,
+            fg_depth_guide, fg_engine,
         ))
         cur_sr_p = st.get("sr_preset") if "sr_preset" in st else (
             st.get("intent_preset") if st.get("intent_preset") in SR_PRESETS and st.get("intent_preset") != "custom" else None
@@ -1626,6 +1946,8 @@ class NpuExtra:
             or fg_hud_auto is not None or fg_hud_offset is not None or fg_hud_debug is not None
             or fg_crop_4x3 is not None or fg_hw_pacing is not None or compare is not None
             or esports_bypass is not None or fg_depth_guide is not None
+            or fg_engine is not None or vrs_mode is not None
+            or (sr is not None and new_fg and new_fg_engine == "auto")
         )
         if fg_live_touch:
             self.write_live_fg(
@@ -1634,13 +1956,15 @@ class NpuExtra:
                 reflex=new_reflex, crt_beam=new_crt, hud_auto=new_hud_auto,
                 hud_offset=new_hud_offset, hud_debug=new_hud_debug,
                 crop_4x3=new_crop_4x3, hw_pacing=new_hw_pacing, compare=new_compare,
-                depth_guide=new_depth_guide,
+                depth_guide=new_depth_guide, fg_engine=new_fg_engine, sr=new_sr,
+                vrs_mode=new_vrs_mode, write_vrs_when_off=(vrs_mode is not None),
             )
-        if sr is not None or sr_res is not None or sr_temporal is not None or sr_sharp is not None or sr_in_res is not None or sr_edge_aa is not None or compare is not None or sr_deblock is not None:
+        if sr is not None or sr_res is not None or sr_temporal is not None or sr_sharp is not None or sr_in_res is not None or sr_edge_aa is not None or compare is not None or sr_deblock is not None or vrs_mode is not None:
             self.write_live_sr(
                 appid, new_sr, new_res, new_temporal, new_sharp,
                 in_res=new_in_res, edge_aa=new_edge_aa, compare=new_compare,
-                deblock=new_deblock,
+                deblock=new_deblock, vrs_mode=new_vrs_mode,
+                write_vrs_when_off=(vrs_mode is not None),
             )
 
         tokens = self.tokens_for(
@@ -1652,6 +1976,7 @@ class NpuExtra:
             fg_hud_offset=new_hud_offset, fg_hud_debug=new_hud_debug,
             fg_crop_4x3=new_crop_4x3, fg_hw_pacing=new_hw_pacing, compare=new_compare,
             sr_deblock=new_deblock, fg_depth_guide=new_depth_guide,
+            fg_engine=new_fg_engine, vrs_mode=new_vrs_mode,
         )
         had = bool(st.get("tokens"))
         if not tokens:
@@ -1717,6 +2042,8 @@ class NpuExtra:
             "fg_crop_4x3": new_crop_4x3,
             "fg_hw_pacing": new_hw_pacing,
             "fg_depth_guide": new_depth_guide,
+            "fg_engine": new_fg_engine,
+            "vrs_mode": new_vrs_mode,
             "compare": new_compare,
             "ac_auto_switch": new_ac_auto,
             "intent_preset": new_intent,
@@ -1940,7 +2267,10 @@ class NpuExtra:
         sr_res_stale = bool(sr != "off" and sr_res == "game" and win_str in V015_STEAM_RESES)
         fg_tokens_stale = bool(fg and any(tok in (st.get("tokens") or []) for tok in LEGACY_FG_LATENCY_TOKENS))
         lo_check = launch_options if isinstance(launch_options, str) else st.get("launch_set")
-        conflicts = detect_conflicts(lo_check, sr=sr, fg=fg, home=self.home)
+        conflicts = detect_conflicts(
+            lo_check, sr=sr, fg=fg, home=self.home,
+            appid=appid, perf_state_path=self._perf_state_path, running=running,
+        )
         gs_fps, gs_refresh = read_gamescope_limits() if (fg and running) else (0, 0)
         if fg and gs_fps > 0:
             mult_num = 2 if fg_mult == "auto" else int(fg_mult or 2)
@@ -1996,6 +2326,12 @@ class NpuExtra:
             "fg_crop_4x3": normalize_auto_tri(st.get("fg_crop_4x3")),
             "fg_hw_pacing": normalize_auto_tri(st.get("fg_hw_pacing")),
             "fg_depth_guide": normalize_fg_depth_guide(st.get("fg_depth_guide")),
+            "fg_engine": normalize_fg_engine(st.get("fg_engine")),
+            "fg_engine_resolved": resolve_fg_engine(st.get("fg_engine"), sr=sr, chip=self.chip, dev=self.dev),
+            "fg_engine_supported": self.fg_engine_supported(),
+            "vrs_mode": normalize_vrs_mode(st.get("vrs_mode")),
+            "vrs_armed": bool(rt.get("vrs_armed")),
+            "vrs_needs_restart": bool(running and normalize_vrs_mode(st.get("vrs_mode")) != "off" and not rt.get("vrs_armed")),
             "compare": normalize_compare(st.get("compare")),
             "ac_auto_switch": bool(st.get("ac_auto_switch", False)),
             "intent_preset": normalize_intent_preset(st.get("intent_preset")),
@@ -2020,9 +2356,11 @@ class NpuExtra:
             "sr_ready": self.sr_ready(),
             "sr_cunny_ready": self.sr_cunny_ready(),
             "sr_cunny_hq_ready": self.sr_cunny_hq_ready(),
+            "sr_qsr_m3x_ready": self.sr_qsr_m3x_ready(),
+            "sr_qsr_l3x_ready": self.sr_qsr_l3x_ready(),
             "sr_ultra_ready": self.sr_ultra_ready(),
             "fg_ready": self.fg_ready(),
-            "active": sr != "off" or fg,
+            "active": sr != "off" or fg or normalize_vrs_mode(st.get("vrs_mode")) != "off",
             "fg_live": fg_live,
             "fg_loaded": fg_loaded,
             "fg_running": fg_running,

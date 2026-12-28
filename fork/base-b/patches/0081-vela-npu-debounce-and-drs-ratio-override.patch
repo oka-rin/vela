@@ -1,0 +1,633 @@
+From 80e4555cea0f4573986680a53477546a0d3962f4 Mon Sep 17 00:00:00 2001
+From: Vela <vela@local>
+Date: Mon, 28 Dec 2026 00:46:47 +0100
+Subject: [PATCH 81/82] vela: debounce transient NPU async flips and enforce
+ DRS max on ratio override
+
+Fixes two Ghost of Tsushima bugs observed in VELA-BAYU7J and VELA-7YBZEU:
+
+1. NPU exact/async thrashing: On reset=true frames (cutscene camera cuts and
+   menu transitions), the FSR 4 VK provider drops the exact tail (pcase=2) and
+   sets exact_run=false for one frame before re-entering exact (pcase=4) on
+   the next frame, causing Bridge::drain() to emit transient 'Vela NPU: on,
+   async' -> 'Vela NPU: on, exact' pairs 1 frame apart even though npuexact=1
+   never changed. Parse npuexact live in VelaLive.h (without triggering backend
+   recreate) and debounce transient async flips in Fsr4VkCore via
+   Fsr4NpuDebounce.h (requires 16 frames or 500 ms before emitting async when
+   exact mode is preferred; immediate when npuexact=0).
+
+2. DRS games ignoring UpscaleRatioOverrideValue: hk_xessGetOptimalInputResolution
+   previously hardcoded pInputResolutionMax = Output and ignored
+   DrsMinOverrideEnabled/DrsMaxOverrideEnabled/UpscaleRatioOverrideEnabled,
+   and NVSDK_NGX_DLSS/DLSSD_GetOptimalSettingsCallback left Dynamic_Max_Render
+   at native display size unless DrsMaxOverrideEnabled was explicitly set.
+   Clamp DRS max to the forced render resolution when UpscaleRatioOverrideEnabled
+   is active, guard null XeSS output pointers, fix FFX qualityRatios bounds in
+   FfxApiExe_Dx12/FfxApi_Vk, and log clearly when FFX DynamicResolution runs
+   1:1 inside the game engine despite a ratio override.
+---
+ OptiScaler/NVNGX_Parameter.cpp               |   7 +-
+ OptiScaler/inputs/FfxApiExe_Dx12.cpp         |  52 ++++++-
+ OptiScaler/inputs/FfxApi_Dx12.cpp            |  32 ++++-
+ OptiScaler/inputs/FfxApi_Vk.cpp              |  52 ++++++-
+ OptiScaler/inputs/XeSS_Common.cpp            |  58 ++++++--
+ OptiScaler/upscalers/sgsr3/Fsr4NpuDebounce.h | 139 +++++++++++++++++++
+ OptiScaler/upscalers/sgsr3/Fsr4VkCore.h      |  15 +-
+ OptiScaler/upscalers/sgsr3/VelaLive.h        |  25 +++-
+ 8 files changed, 350 insertions(+), 30 deletions(-)
+ create mode 100644 OptiScaler/upscalers/sgsr3/Fsr4NpuDebounce.h
+
+diff --git a/OptiScaler/NVNGX_Parameter.cpp b/OptiScaler/NVNGX_Parameter.cpp
+index 508a255c..cafc9e68 100644
+--- a/OptiScaler/NVNGX_Parameter.cpp
++++ b/OptiScaler/NVNGX_Parameter.cpp
+@@ -524,8 +524,9 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_DLSS_GetOptimalSettingsCallback(NVSDK_NGX_
+     }
+ 
+     // DRS maximum resolution
++    const bool ratioForced = Config::Instance()->UpscaleRatioOverrideEnabled.value_or_default() && QualityRatio.has_value();
+ 
+-    if (Config::Instance()->DrsMaxOverrideEnabled.value_or_default())
++    if (Config::Instance()->DrsMaxOverrideEnabled.value_or_default() || ratioForced)
+     {
+         InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, OutWidth);
+         InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, OutHeight);
+@@ -676,7 +677,9 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_DLSSD_GetOptimalSettingsCallback(NVSDK_NGX
+     }
+ 
+     // DRS maximum resolution
+-    if (Config::Instance()->DrsMaxOverrideEnabled.value_or_default())
++    const bool ratioForced = Config::Instance()->UpscaleRatioOverrideEnabled.value_or_default() && QualityRatio.has_value();
++
++    if (Config::Instance()->DrsMaxOverrideEnabled.value_or_default() || ratioForced)
+     {
+         InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, OutWidth);
+         InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, OutHeight);
+diff --git a/OptiScaler/inputs/FfxApiExe_Dx12.cpp b/OptiScaler/inputs/FfxApiExe_Dx12.cpp
+index e765b055..4997069f 100644
+--- a/OptiScaler/inputs/FfxApiExe_Dx12.cpp
++++ b/OptiScaler/inputs/FfxApiExe_Dx12.cpp
+@@ -22,6 +22,7 @@
+ #include "ffx_upscale.h"
+ #include "dx12/ffx_api_dx12.h"
+ #include "FfxApiExe_Dx12.h"
++#include <iterator>
+ 
+ inline static PfnFfxCreateContext _D3D12_CreateContext = nullptr;
+ inline static PfnFfxDestroyContext _D3D12_DestroyContext = nullptr;
+@@ -38,6 +39,18 @@ static std::atomic<ID3D12Device*> _nvngxDevice { nullptr };
+ static bool _nvngxInited = false;
+ static float qualityRatios[] = { 1.0f, 1.5f, 1.7f, 2.0f, 3.0f };
+ 
++static float GetDefaultQualityRatioFfx(uint32_t qualityMode)
++{
++    if (qualityMode < std::size(qualityRatios))
++        return qualityRatios[qualityMode];
++
++    if (qualityMode == 5u || qualityMode == 100u)
++        return 1.3f;
++
++    LOG_WARN("Out-of-range FFX quality mode {}, falling back to 1.5f", qualityMode);
++    return 1.5f;
++}
++
+ static bool CreateDLSSContext(ffxContext handle, const ffxDispatchDescUpscale* pExecParams)
+ {
+     LOG_DEBUG("context: {:X}", (size_t) handle);
+@@ -308,13 +321,30 @@ static ffxReturnCode_t exe_ffxQuery_Dx12(ffxContext* context, ffxQueryDescHeader
+     if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE)
+     {
+         auto ratioDesc = (ffxQueryDescUpscaleGetRenderResolutionFromQualityMode*) desc;
+-        auto ratio = GetQualityOverrideRatioFfx(ratioDesc->qualityMode).value_or(qualityRatios[ratioDesc->qualityMode]);
++        auto ratio = GetQualityOverrideRatioFfx(ratioDesc->qualityMode)
++                         .value_or(GetDefaultQualityRatioFfx(ratioDesc->qualityMode));
++        if (ratio <= 0.0f)
++            ratio = 1.5f;
++
++        uint32_t outW = (uint32_t) (ratioDesc->displayWidth / ratio);
++        uint32_t outH = (uint32_t) (ratioDesc->displayHeight / ratio);
++
++        if (Config::Instance()->RoundInternalResolution.has_value())
++        {
++            const int r = Config::Instance()->RoundInternalResolution.value();
++            if (r > 0)
++            {
++                const uint32_t ru = static_cast<uint32_t>(r);
++                outW -= outW % ru;
++                outH -= outH % ru;
++            }
++        }
+ 
+         if (ratioDesc->pOutRenderHeight != nullptr)
+-            *ratioDesc->pOutRenderHeight = (uint32_t) (ratioDesc->displayHeight / ratio);
++            *ratioDesc->pOutRenderHeight = outH;
+ 
+         if (ratioDesc->pOutRenderWidth != nullptr)
+-            *ratioDesc->pOutRenderWidth = (uint32_t) (ratioDesc->displayWidth / ratio);
++            *ratioDesc->pOutRenderWidth = outW;
+ 
+         if (ratioDesc->pOutRenderWidth != nullptr && ratioDesc->pOutRenderHeight != nullptr)
+             LOG_DEBUG("Quality mode: {}, Render resolution: {}x{}", ratioDesc->qualityMode, *ratioDesc->pOutRenderWidth,
+@@ -327,10 +357,20 @@ static ffxReturnCode_t exe_ffxQuery_Dx12(ffxContext* context, ffxQueryDescHeader
+     else if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE)
+     {
+         auto scaleDesc = (ffxQueryDescUpscaleGetUpscaleRatioFromQualityMode*) desc;
+-        *scaleDesc->pOutUpscaleRatio = GetQualityOverrideRatioFfx((FfxApiUpscaleQualityMode) scaleDesc->qualityMode)
+-                                           .value_or(qualityRatios[scaleDesc->qualityMode]);
++        auto ratio = GetQualityOverrideRatioFfx((FfxApiUpscaleQualityMode) scaleDesc->qualityMode)
++                         .value_or(GetDefaultQualityRatioFfx(scaleDesc->qualityMode));
++        if (ratio <= 0.0f)
++            ratio = 1.5f;
+ 
+-        LOG_DEBUG("Quality mode: {}, Upscale ratio: {}", scaleDesc->qualityMode, *scaleDesc->pOutUpscaleRatio);
++        if (scaleDesc->pOutUpscaleRatio != nullptr)
++        {
++            *scaleDesc->pOutUpscaleRatio = ratio;
++            LOG_DEBUG("Quality mode: {}, Upscale ratio: {}", scaleDesc->qualityMode, *scaleDesc->pOutUpscaleRatio);
++        }
++        else
++        {
++            LOG_WARN("Quality mode: {}, pOutUpscaleRatio is null!", scaleDesc->qualityMode);
++        }
+ 
+         return FFX_API_RETURN_OK;
+     }
+diff --git a/OptiScaler/inputs/FfxApi_Dx12.cpp b/OptiScaler/inputs/FfxApi_Dx12.cpp
+index 54539553..1313b845 100644
+--- a/OptiScaler/inputs/FfxApi_Dx12.cpp
++++ b/OptiScaler/inputs/FfxApi_Dx12.cpp
+@@ -135,6 +135,20 @@ static bool CreateDLSSContext(ffxContext handle, const ffxDispatchDescUpscale* p
+ 
+     LOG_INFO("renderWidth: {}, maxWidth: {}, ratio: {}", renderWidth, width, ratio);
+ 
++    if (State::Instance().dynamicResolution && Config::Instance()->UpscaleRatioOverrideEnabled.value_or_default() &&
++        Config::Instance()->UpscaleRatioOverrideValue.value_or_default() > 1.05f && ratio <= 1.01f)
++    {
++        static bool loggedFfxDrsOverride = false;
++        if (!loggedFfxDrsOverride)
++        {
++            loggedFfxDrsOverride = true;
++            LOG_INFO("FFX DynamicResolution is active at 1:1 ({}x{}) while UpscaleRatioOverride={:.2f}; FFX DRS "
++                     "manages render size inside the game engine and ignores quality-mode ratio queries",
++                     renderWidth, pExecParams->renderSize.height,
++                     Config::Instance()->UpscaleRatioOverrideValue.value_or_default());
++        }
++    }
++
+     if (ratio > 2.0)
+         params->Set(NVSDK_NGX_Parameter_PerfQualityValue, NVSDK_NGX_PerfQuality_Value_UltraPerformance);
+     else if (ratio <= 2.0 && ratio > 1.7)
+@@ -477,11 +491,25 @@ ffxReturnCode_t ffxQuery_Dx12(ffxContext* context, ffxQueryDescHeader* desc)
+         if (ratio <= 0.0f)
+             ratio = 1.5f;
+ 
++        uint32_t outW = (uint32_t) (ratioDesc->displayWidth / ratio);
++        uint32_t outH = (uint32_t) (ratioDesc->displayHeight / ratio);
++
++        if (Config::Instance()->RoundInternalResolution.has_value())
++        {
++            const int r = Config::Instance()->RoundInternalResolution.value();
++            if (r > 0)
++            {
++                const uint32_t ru = static_cast<uint32_t>(r);
++                outW -= outW % ru;
++                outH -= outH % ru;
++            }
++        }
++
+         if (ratioDesc->pOutRenderHeight != nullptr)
+-            *ratioDesc->pOutRenderHeight = (uint32_t) (ratioDesc->displayHeight / ratio);
++            *ratioDesc->pOutRenderHeight = outH;
+ 
+         if (ratioDesc->pOutRenderWidth != nullptr)
+-            *ratioDesc->pOutRenderWidth = (uint32_t) (ratioDesc->displayWidth / ratio);
++            *ratioDesc->pOutRenderWidth = outW;
+ 
+         if (ratioDesc->pOutRenderWidth != nullptr && ratioDesc->pOutRenderHeight != nullptr)
+             LOG_DEBUG("Quality mode: {}, Render resolution: {}x{}", ratioDesc->qualityMode, *ratioDesc->pOutRenderWidth,
+diff --git a/OptiScaler/inputs/FfxApi_Vk.cpp b/OptiScaler/inputs/FfxApi_Vk.cpp
+index 8a66656b..20cab566 100644
+--- a/OptiScaler/inputs/FfxApi_Vk.cpp
++++ b/OptiScaler/inputs/FfxApi_Vk.cpp
+@@ -16,6 +16,7 @@
+ #include <nvsdk_ngx_vk.h>
+ #include <nvsdk_ngx_helpers_vk.h>
+ #include <misc/DeferredRelease.h>
++#include <iterator>
+ 
+ static std::unordered_map<ffxContext, ffxCreateContextDescUpscale> _initParams;
+ static std::unordered_map<ffxContext, NVSDK_NGX_Parameter*> _nvParams;
+@@ -29,6 +30,18 @@ static bool _nvngxInited = false;
+ static float qualityRatios[] = { 1.0f, 1.5f, 1.7f, 2.0f, 3.0f };
+ static size_t _contextCounter = 0x00001ee7;
+ 
++static float GetDefaultQualityRatioFfx(uint32_t qualityMode)
++{
++    if (qualityMode < std::size(qualityRatios))
++        return qualityRatios[qualityMode];
++
++    if (qualityMode == 5u || qualityMode == 100u)
++        return 1.3f;
++
++    LOG_WARN("Out-of-range FFX quality mode {}, falling back to 1.5f", qualityMode);
++    return 1.5f;
++}
++
+ static VkImageView depthImageView = nullptr;
+ static VkImageView expImageView = nullptr;
+ static VkImageView biasImageView = nullptr;
+@@ -542,13 +555,30 @@ ffxReturnCode_t ffxQuery_Vk(ffxContext* context, ffxQueryDescHeader* desc)
+     if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE)
+     {
+         auto ratioDesc = (ffxQueryDescUpscaleGetRenderResolutionFromQualityMode*) desc;
+-        auto ratio = GetQualityOverrideRatioFfx(ratioDesc->qualityMode).value_or(qualityRatios[ratioDesc->qualityMode]);
++        auto ratio = GetQualityOverrideRatioFfx(ratioDesc->qualityMode)
++                         .value_or(GetDefaultQualityRatioFfx(ratioDesc->qualityMode));
++        if (ratio <= 0.0f)
++            ratio = 1.5f;
++
++        uint32_t outW = (uint32_t) (ratioDesc->displayWidth / ratio);
++        uint32_t outH = (uint32_t) (ratioDesc->displayHeight / ratio);
++
++        if (Config::Instance()->RoundInternalResolution.has_value())
++        {
++            const int r = Config::Instance()->RoundInternalResolution.value();
++            if (r > 0)
++            {
++                const uint32_t ru = static_cast<uint32_t>(r);
++                outW -= outW % ru;
++                outH -= outH % ru;
++            }
++        }
+ 
+         if (ratioDesc->pOutRenderHeight != nullptr)
+-            *ratioDesc->pOutRenderHeight = (uint32_t) (ratioDesc->displayHeight / ratio);
++            *ratioDesc->pOutRenderHeight = outH;
+ 
+         if (ratioDesc->pOutRenderWidth != nullptr)
+-            *ratioDesc->pOutRenderWidth = (uint32_t) (ratioDesc->displayWidth / ratio);
++            *ratioDesc->pOutRenderWidth = outW;
+ 
+         if (ratioDesc->pOutRenderWidth != nullptr && ratioDesc->pOutRenderHeight != nullptr)
+             LOG_DEBUG("Quality mode: {}, Render resolution: {}x{}", ratioDesc->qualityMode, *ratioDesc->pOutRenderWidth,
+@@ -561,10 +591,20 @@ ffxReturnCode_t ffxQuery_Vk(ffxContext* context, ffxQueryDescHeader* desc)
+     else if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE)
+     {
+         auto scaleDesc = (ffxQueryDescUpscaleGetUpscaleRatioFromQualityMode*) desc;
+-        *scaleDesc->pOutUpscaleRatio = GetQualityOverrideRatioFfx((FfxApiUpscaleQualityMode) scaleDesc->qualityMode)
+-                                           .value_or(qualityRatios[scaleDesc->qualityMode]);
++        auto ratio = GetQualityOverrideRatioFfx((FfxApiUpscaleQualityMode) scaleDesc->qualityMode)
++                         .value_or(GetDefaultQualityRatioFfx(scaleDesc->qualityMode));
++        if (ratio <= 0.0f)
++            ratio = 1.5f;
+ 
+-        LOG_DEBUG("Quality mode: {}, Upscale ratio: {}", scaleDesc->qualityMode, *scaleDesc->pOutUpscaleRatio);
++        if (scaleDesc->pOutUpscaleRatio != nullptr)
++        {
++            *scaleDesc->pOutUpscaleRatio = ratio;
++            LOG_DEBUG("Quality mode: {}, Upscale ratio: {}", scaleDesc->qualityMode, *scaleDesc->pOutUpscaleRatio);
++        }
++        else
++        {
++            LOG_WARN("Quality mode: {}, pOutUpscaleRatio is null!", scaleDesc->qualityMode);
++        }
+ 
+         return FFX_API_RETURN_OK;
+     }
+diff --git a/OptiScaler/inputs/XeSS_Common.cpp b/OptiScaler/inputs/XeSS_Common.cpp
+index 5331150b..a914fee8 100644
+--- a/OptiScaler/inputs/XeSS_Common.cpp
++++ b/OptiScaler/inputs/XeSS_Common.cpp
+@@ -196,6 +196,9 @@ xess_result_t hk_xessGetInputResolution(xess_context_handle_t hContext, const xe
+ {
+     LOG_DEBUG("");
+ 
++    if (pOutputResolution == nullptr || pInputResolution == nullptr)
++        return XESS_RESULT_ERROR_INVALID_ARGUMENT;
++
+     unsigned int OutWidth;
+     unsigned int OutHeight;
+     float scalingRatio = 0.0f;
+@@ -305,6 +308,9 @@ xess_result_t hk_xessGetOptimalInputResolution(xess_context_handle_t hContext, c
+                                                xess_2d_t* pInputResolutionOptimal, xess_2d_t* pInputResolutionMin,
+                                                xess_2d_t* pInputResolutionMax)
+ {
++    if (pOutputResolution == nullptr)
++        return XESS_RESULT_ERROR_INVALID_ARGUMENT;
++
+     LOG_DEBUG("pOutputResolution: {}x{}", pOutputResolution->x, pOutputResolution->y);
+ 
+     unsigned int OutWidth;
+@@ -375,16 +381,52 @@ xess_result_t hk_xessGetOptimalInputResolution(xess_context_handle_t hContext, c
+         scalingRatio = (float) OutWidth / (float) pOutputResolution->x;
+     }
+ 
+-    pInputResolutionOptimal->x = OutWidth;
+-    pInputResolutionOptimal->y = OutHeight;
+-    pInputResolutionMin->x = (unsigned int) ((float) pOutputResolution->x / 3.0);
+-    pInputResolutionMin->y = (unsigned int) ((float) pOutputResolution->y / 3.0);
+-    pInputResolutionMax->x = pOutputResolution->x;
+-    pInputResolutionMax->y = pOutputResolution->y;
++    unsigned int drsMinW = (unsigned int) ((float) pOutputResolution->x / 3.0f);
++    unsigned int drsMinH = (unsigned int) ((float) pOutputResolution->y / 3.0f);
++    unsigned int drsMaxW = pOutputResolution->x;
++    unsigned int drsMaxH = pOutputResolution->y;
++
++    const bool ratioForced = Config::Instance()->UpscaleRatioOverrideEnabled.value_or_default() && QualityRatio.has_value();
++
++    if (Config::Instance()->DrsMinOverrideEnabled.value_or_default() || qualitySettings == XESS_QUALITY_SETTING_AA ||
++        OutWidth < drsMinW || OutHeight < drsMinH)
++    {
++        drsMinW = OutWidth;
++        drsMinH = OutHeight;
++    }
++
++    // When a fixed upscale ratio override or DrsMaxOverride is active, cap DRS max to the requested resolution so
++    // DRS titles (e.g. Ghost of Tsushima XeSS) do not scale back up to 1:1 native.
++    if (Config::Instance()->DrsMaxOverrideEnabled.value_or_default() || ratioForced ||
++        (Config::Instance()->ExtendedLimits.value_or_default() && OutWidth > pOutputResolution->x))
++    {
++        drsMaxW = OutWidth;
++        drsMaxH = OutHeight;
++    }
++
++    if (drsMinW > drsMaxW)
++        drsMinW = drsMaxW;
++    if (drsMinH > drsMaxH)
++        drsMinH = drsMaxH;
++
++    if (pInputResolutionOptimal != nullptr)
++    {
++        pInputResolutionOptimal->x = OutWidth;
++        pInputResolutionOptimal->y = OutHeight;
++    }
++    if (pInputResolutionMin != nullptr)
++    {
++        pInputResolutionMin->x = drsMinW;
++        pInputResolutionMin->y = drsMinH;
++    }
++    if (pInputResolutionMax != nullptr)
++    {
++        pInputResolutionMax->x = drsMaxW;
++        pInputResolutionMax->y = drsMaxH;
++    }
+ 
+     LOG_DEBUG("pInputResolutionOptimal: {}x{}, pInputResolutionMin: {}x{}, pInputResolutionMax: {}x{}",
+-              pInputResolutionOptimal->x, pInputResolutionOptimal->y, pInputResolutionMin->x, pInputResolutionMin->y,
+-              pInputResolutionMax->x, pInputResolutionMax->y);
++              OutWidth, OutHeight, drsMinW, drsMinH, drsMaxW, drsMaxH);
+ 
+     return XESS_RESULT_SUCCESS;
+ }
+diff --git a/OptiScaler/upscalers/sgsr3/Fsr4NpuDebounce.h b/OptiScaler/upscalers/sgsr3/Fsr4NpuDebounce.h
+new file mode 100644
+index 00000000..644896ff
+--- /dev/null
++++ b/OptiScaler/upscalers/sgsr3/Fsr4NpuDebounce.h
+@@ -0,0 +1,139 @@
++#pragma once
++// Debounces transient 1-frame "Vela NPU: on, async" <-> "Vela NPU: on, exact" status flips emitted by the FSR 4 VK
++// provider on reset=true frames (cutscene camera cuts / menu transitions) while exact mode (npuexact=1) is preferred.
++// Pure C++20 header (no Win32/Vulkan dependencies) so it can be unit-tested directly on host.
++#include <atomic>
++#include <cstdint>
++#include <mutex>
++#include <string_view>
++
++class Fsr4NpuDebounce
++{
++  public:
++    enum class Mode : uint8_t
++    {
++        Unknown = 0,
++        Off,
++        Exact,
++        Async,
++        Fallback
++    };
++
++    static constexpr uint32_t kAsyncHoldFrames = 16;
++    static constexpr uint64_t kAsyncHoldMs = 500;
++
++    static Fsr4NpuDebounce& Instance()
++    {
++        static Fsr4NpuDebounce s;
++        return s;
++    }
++
++    // Returns true if the message should be logged immediately; false if suppressed/deferred.
++    bool OnMessage(std::string_view msg, bool exactPreferred, uint64_t nowMs)
++    {
++        std::lock_guard<std::mutex> lock(_mu);
++        if (msg == "Vela NPU: on, exact")
++        {
++            ClearPendingLocked();
++            if (_emitted == Mode::Exact)
++                return false;
++            _emitted = Mode::Exact;
++            return true;
++        }
++        if (msg == "Vela NPU: on, async")
++        {
++            if (!exactPreferred)
++            {
++                ClearPendingLocked();
++                if (_emitted == Mode::Async)
++                    return false;
++                _emitted = Mode::Async;
++                return true;
++            }
++            if (_emitted == Mode::Async)
++                return false;
++            if (!_pendingAsync)
++            {
++                _pendingAsync = true;
++                _pendingFrames = 0;
++                _pendingStartMs = nowMs;
++                _hasPending.store(true, std::memory_order_release);
++            }
++            return false;
++        }
++        if (msg.rfind("Vela NPU: fallback", 0) == 0)
++        {
++            ClearPendingLocked();
++            _emitted = Mode::Fallback;
++            return true;
++        }
++        if (msg == "Vela NPU: off")
++        {
++            ClearPendingLocked();
++            _emitted = Mode::Off;
++            return true;
++        }
++        return true;
++    }
++
++    // Called once per dispatched FSR 4 frame. Returns true if a deferred "Vela NPU: on, async" has persisted long
++    // enough (or exactPreferred was turned off) and should now be emitted.
++    bool OnFrame(uint64_t nowMs, bool exactPreferred)
++    {
++        if (!_hasPending.load(std::memory_order_acquire))
++            return false;
++        std::lock_guard<std::mutex> lock(_mu);
++        if (!_pendingAsync)
++            return false;
++        ++_pendingFrames;
++        const bool elapsed = (nowMs >= _pendingStartMs) && ((nowMs - _pendingStartMs) >= kAsyncHoldMs);
++        if (!exactPreferred || _pendingFrames >= kAsyncHoldFrames || elapsed)
++        {
++            ClearPendingLocked();
++            if (_emitted != Mode::Async)
++            {
++                _emitted = Mode::Async;
++                return true;
++            }
++        }
++        return false;
++    }
++
++    void OnOff()
++    {
++        std::lock_guard<std::mutex> lock(_mu);
++        ClearPendingLocked();
++        _emitted = Mode::Off;
++    }
++
++    void Reset()
++    {
++        std::lock_guard<std::mutex> lock(_mu);
++        ClearPendingLocked();
++        _emitted = Mode::Unknown;
++    }
++
++    Mode EmittedMode() const
++    {
++        std::lock_guard<std::mutex> lock(_mu);
++        return _emitted;
++    }
++
++    bool HasPendingAsync() const { return _hasPending.load(std::memory_order_acquire); }
++
++  private:
++    void ClearPendingLocked()
++    {
++        _pendingAsync = false;
++        _pendingFrames = 0;
++        _pendingStartMs = 0;
++        _hasPending.store(false, std::memory_order_release);
++    }
++
++    mutable std::mutex _mu;
++    Mode _emitted = Mode::Unknown;
++    bool _pendingAsync = false;
++    uint32_t _pendingFrames = 0;
++    uint64_t _pendingStartMs = 0;
++    std::atomic<bool> _hasPending { false };
++};
+diff --git a/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h b/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
+index 09f319c4..7467453a 100644
+--- a/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
++++ b/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
+@@ -12,7 +12,9 @@
+ #include <Util.h>
+ #include <vulkan/vulkan.h>
+ #include "Fsr4FrameViews.h"
++#include "Fsr4NpuDebounce.h"
+ #include "Fsr4PrepSpv.h"
++#include "VelaLive.h"
+ #include "VelaVkPipeCache.h"
+ 
+ #include <algorithm>
+@@ -494,6 +496,7 @@ class Fsr4VkCore
+         if (_npu == 0 && NpuShown())
+         {
+             LOG_INFO("Vela NPU: off");
++            Fsr4NpuDebounce::Instance().OnOff();
+             NpuShown() = false;
+         }
+         _freshViews = EnvOn("VELA_FSR4_FRESH_VIEWS");
+@@ -647,6 +650,11 @@ class Fsr4VkCore
+                      p.mvPass ? " [mvPass]" : "", p.depthPass ? " [depthPrep]" : "",
+                      p.colorPass ? (_infClamp ? " [colorPrep+infClamp]" : " [colorPrep]") : "",
+                      p.outKind != 0 ? " [outBridge]" : "");
++        if (Fsr4NpuDebounce::Instance().OnFrame(GetTickCount64(), VelaLive::ExactPreferred()))
++        {
++            NpuShown() = true;
++            LOG_INFO("Vela NPU: on, async");
++        }
+         return true;
+     }
+ 
+@@ -764,8 +772,11 @@ class Fsr4VkCore
+             s += (*p < 128) ? (char) *p : '?';
+         if (s.rfind("Vela NPU: ", 0) == 0)
+         {
+-            NpuShown() = true;
+-            LOG_INFO("{}", s);  // the plugin parses these lines exactly
++            if (Fsr4NpuDebounce::Instance().OnMessage(s, VelaLive::ExactPreferred(), GetTickCount64()))
++            {
++                NpuShown() = true;
++                LOG_INFO("{}", s);  // the plugin parses these lines exactly
++            }
+             return;
+         }
+         LOG_INFO("Vela FSR 4 VK provider ({}): {}", type, s);
+diff --git a/OptiScaler/upscalers/sgsr3/VelaLive.h b/OptiScaler/upscalers/sgsr3/VelaLive.h
+index 9d0d3380..bee1474e 100644
+--- a/OptiScaler/upscalers/sgsr3/VelaLive.h
++++ b/OptiScaler/upscalers/sgsr3/VelaLive.h
+@@ -63,8 +63,9 @@ struct Values
+     float mk = -1.0f;
+     float fresh = -1.0f;
+     int sq = -1, ncap = -1, disocc = -1;
+-    int lossy = 1;  // FSR 4.1 Lite: network every N-th frame
+-    int npu = 0;    // FSR 4.1 Lite network on the NPU: 0 off, 1 exact, 2 async
++    int lossy = 1;    // FSR 4.1 Lite: network every N-th frame
++    int npu = 0;      // FSR 4.1 Lite network on the NPU: 0 off, 1 exact, 2 async
++    int npuexact = -1; // Full FSR 4.1.1 NPU schedule: -1 unset (default exact), 0 async, 1 exact (polled live, no recreate)
+ };
+ 
+ // Vela 0.8.13 / v0.21.0: per-handle FSR 4 / ANF failure tracking so one failing context (e.g. a secondary
+@@ -226,6 +227,8 @@ inline Values Parse(const std::string& text)
+             v.lossy = std::max(1, std::min(atoi(s.c_str()), 8));
+         else if (k == "npu")
+             v.npu = std::max(0, std::min(atoi(s.c_str()), 2));
++        else if (k == "npuexact")
++            v.npuexact = (s == "0") ? 0 : (s == "1") ? 1 : -1;
+     }
+     return v;
+ }
+@@ -309,9 +312,10 @@ inline const Values& Poll(bool force = false)
+     s.text = text;
+     s.cur = Parse(text);
+     ApplyRatio(s.cur);
+-    LOG_INFO("Vela live ({0}): model {1} ratio {2} amax {3} alphak {4} mk {5} fresh {6} sq {7} ncap {8} disocc {9} lossy {10} npu {11}",
++    LOG_INFO("Vela live ({0}): model {1} ratio {2} amax {3} alphak {4} mk {5} fresh {6} sq {7} ncap {8} disocc {9} lossy {10} npu {11} npuexact {12}",
+              text.empty() ? "no file, launch settings" : p, ModelName(s.cur.model), s.cur.ratio, s.cur.amax,
+-             s.cur.alphaK, s.cur.mk, s.cur.fresh, s.cur.sq, s.cur.ncap, s.cur.disocc, s.cur.lossy, s.cur.npu);
++             s.cur.alphaK, s.cur.mk, s.cur.fresh, s.cur.sq, s.cur.ncap, s.cur.disocc, s.cur.lossy, s.cur.npu,
++             s.cur.npuexact);
+     return s.cur;
+ }
+ 
+@@ -341,4 +345,17 @@ inline bool AmdForFfx = false;
+ 
+ // The values as last read (per-frame constants; the NVNGX evaluate path polls).
+ inline const Values& Cur() { return St().cur; }
++
++// Matches fv_npu.hpp exact_setting(): live npuexact=0|1 wins, then VELA_NPU_EXACT env, default exact (true).
++inline bool ExactPreferred()
++{
++    const int live = St().cur.npuexact;
++    if (live == 0)
++        return false;
++    if (live == 1)
++        return true;
++    if (const char* e = std::getenv("VELA_NPU_EXACT"); e != nullptr && e[0] == '0')
++        return false;
++    return true;
++}
+ } // namespace VelaLive
+-- 
+2.54.0.windows.1
+

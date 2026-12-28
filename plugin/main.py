@@ -128,7 +128,7 @@ class Plugin:
             decky.logger.error(f"npu: layer manifest: {e}")
         self.npu_extra = npu_extra.NpuExtra(
             os.path.join(ASSETS, "npu"), home, settings,
-            log=decky.logger.info, chip=self.chip,
+            log=decky.logger.info, chip=self.chip, dev=self.dev,
             service_ok=lambda: bool(self.npu.service().get("running")),
             fg_service_ok=self._fg_service_ok,
         )
@@ -172,6 +172,8 @@ class Plugin:
         self.npu_upd = npu_updater.NpuUpdater(
             settings, log=decky.logger.info, ssl_context=report.ssl_context, home=home,
             on_complete=self._on_npu_update_done,
+            chip_policy=lambda: getattr(self, "chip", None),
+            cdsp_check=lambda: npu.cdsp_present(self.npu._cdsp_nodes),
         )
         try:
             self.user_settings.apply_npu_power_mode()
@@ -686,6 +688,9 @@ class Plugin:
                     if str(st.get("sr") or "off").lower() != "off":
                         nx.write_live_sr(aid, "off")
                 else:
+                    sr_m, sr_r = npu_extra.normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
+                    vrs_m = npu_extra.normalize_vrs_mode(st.get("vrs_mode"))
+                    fg_eng = npu_extra.normalize_fg_engine(st.get("fg_engine"))
                     if st.get("fg"):
                         nx.write_live_fg(
                             aid, True, st.get("fg_mult", 2), st.get("fg_cap", 0),
@@ -694,14 +699,19 @@ class Plugin:
                             target_fps=npu_extra.normalize_fg_target_fps(st.get("fg_target_fps")),
                             overlay=npu_extra.normalize_fg_overlay(st.get("fg_overlay")),
                             latency=npu_extra.normalize_fg_latency(st.get("fg_latency")),
+                            fg_engine=fg_eng, sr=sr_m, vrs_mode=vrs_m,
                         )
-                    sr_m, sr_r = npu_extra.normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
+                    elif vrs_m != "off":
+                        nx.write_live_fg(aid, False, vrs_mode=vrs_m)
                     if sr_m != "off":
                         nx.write_live_sr(
                             aid, sr_m, sr_r, bool(st.get("sr_temporal")),
                             npu_extra.normalize_sr_sharp(st.get("sr_sharp")),
                             in_res=npu_extra.normalize_sr_in_res(st.get("sr_in_res")),
+                            vrs_mode=vrs_m,
                         )
+                    elif vrs_m != "off":
+                        nx.write_live_sr(aid, "off", vrs_mode=vrs_m)
         return {"paused_all": paused}
 
     async def get_settings(self):
@@ -767,14 +777,23 @@ class Plugin:
         return res
 
     def _on_npu_update_done(self, state):
-        """Immediately refresh cached NPU service state, chip policy, and manifests when an NPU install/update completes."""
+        """Immediately refresh cached chip policy, NPU service state, and manifests when an NPU install/update/uninstall completes."""
         try:
-            if getattr(self, "npu", None) is not None:
-                self.npu.service(fresh=True)
             if getattr(self, "chip", None) is not None:
                 device.refresh(self, self.v79_dirs, self.v81_dirs, log=decky.logger.info, v75_dirs=getattr(self, "v75_dirs", None))
+            if getattr(self, "npu", None) is not None:
+                if hasattr(self.npu, "invalidate"):
+                    self.npu.invalidate()
+                self.npu.service(fresh=True)
+                try:
+                    self.npu.sync_manifest()
+                except (OSError, ValueError):
+                    pass
             if getattr(self, "npu_extra", None) is not None:
+                if hasattr(self.npu_extra, "_rt_cache"):
+                    self.npu_extra._rt_cache.clear()
                 self.npu_extra.sync_manifests()
+                self.npu_extra.ensure_live()
         except Exception:
             decky.logger.exception("npu_update_done refresh")
 
@@ -783,7 +802,9 @@ class Plugin:
         nu = getattr(self, "npu_upd", None)
         if nu is None:
             return {"installed_pkg": None, "latest_pkg": None, "latest_tag": None, "raw_size": None,
-                    "has_update": False, "passwordless": False, "job": {"state": "idle", "stage": "", "error": None, "exit_code": None, "lines": []}}
+                    "chip_supported": True, "chip_note": None,
+                    "has_update": False, "passwordless": False,
+                    "job": {"state": "idle", "stage": "", "error": None, "error_code": None, "error_detail": None, "exit_code": None, "lines": []}}
         return await self._run(nu.status, bool(refresh), lock=False)
 
     async def npu_update_start(self, password=""):
@@ -823,12 +844,21 @@ class Plugin:
         if nu is None:
             return {"ok": False, "error": "not_ready"}
         res = await self._run(nu.uninstall_user, bool(gameutil.running_appids()), lock=False)
-        if res.get("ok") and getattr(self, "npu", None) is not None:
-            try:
-                self.npu.service(fresh=True)
-            except Exception:
-                pass
+        if res.get("ok"):
+            self._on_npu_update_done("ok")
         return res
+
+    async def uninstall_npu_sysext(self, password=""):
+        """Uninstall legacy system-extension NPU package via verified GitHub uninstaller + 1-time sudo."""
+        nu = getattr(self, "npu_upd", None)
+        if nu is None:
+            return {"ok": False, "error": "not_ready"}
+        return await self._run(
+            nu.uninstall_sysext,
+            password if password else None,
+            bool(gameutil.running_appids()),
+            lock=False,
+        )
 
     async def update_enable(self, on):
         return await self._run(self.upd.set_enabled, bool(on), lock=False)
@@ -862,14 +892,15 @@ class Plugin:
         return v
 
     def _anf_offered(self, s3, chip):
-        """ANF: the plugin's DLL has it, this chip may (SM8550 / SM8650, v73 graphs), the NPU is ready and the system package carries an ANF
-        family (package 18 or newer). SM8650 (v73 graphs on the V75 runtime): also the installer's check file says every family
-        installed passed its output-hash check on this unit; a failed family, or no file, hides ANF. Anything else: not in the panel at all."""
+        """ANF: the plugin's DLL has it, this chip supports ANF (SM8550, SM8650, SM8750+v79, SM8850+v81, Q-7790),
+        the NPU is ready, and ANF graphs are compiled/ready on-device (gracefully falling back when anf.wpack is not yet compiled)."""
         if not s3.get("anf_available") or chip is None or not chip.get("anf") or not chip.get("fsr4", True):
             return False
         st = s3.get("npu")
         svc = (st or {}).get("service") or {}
         if not (presets.npu_ready(st) and svc.get("anf_graphs")):
+            return False
+        if svc.get("anf_ready") is False:
             return False
         if chip.get("anf_check"):
             chk = svc.get("anf_check") or {}
@@ -1163,6 +1194,8 @@ class Plugin:
                     fg_anti_lag=st_nx.get("fg_anti_lag"),
                     fg_overlay=st_nx.get("fg_overlay"),
                     fg_latency=st_nx.get("fg_latency"),
+                    fg_engine=st_nx.get("fg_engine"),
+                    vrs_mode=st_nx.get("vrs_mode"),
                 )
         if launch_options is None or not self.s3.status(appid)["installed"]:
             return {"launch_options": launch_options}  # Steam's options not read: nothing to rewrite
@@ -1534,6 +1567,36 @@ class Plugin:
     async def set_npu_exact(self, appid, exact):
         return await self._run(self._set_npu_exact, str(appid), bool(exact))
 
+    def _set_drs_target_fps(self, appid, target_fps, min_scale=None, max_scale=None):
+        fps = 0 if target_fps in (None, "", "0", 0, "off") else int(target_fps)
+        if fps not in live.DRS_TARGET_FPS:
+            raise ValueError(f"unknown drs_target_fps {target_fps!r}")
+        if fps == 0:
+            patch = {"drs_target_fps": None, "drs_min_scale": None, "drs_max_scale": None}
+        else:
+            patch = {
+                "drs_target_fps": fps,
+                "drs_min_scale": live.DRS_DEFAULT_MIN_SCALE if min_scale is None else float(min_scale),
+                "drs_max_scale": live.DRS_DEFAULT_MAX_SCALE if max_scale is None else float(max_scale),
+            }
+        lv = self.live.set(appid, patch)
+        adv = getattr(self, "advisor", None)
+        if adv is not None:
+            adv.clear_streak(appid)
+        return {
+            "drs_target_fps": lv.get("drs_target_fps", 0),
+            "drs_min_scale": lv.get("drs_min_scale"),
+            "drs_max_scale": lv.get("drs_max_scale"),
+            "live": lv,
+        }
+
+    async def set_drs_target_fps(self, appid, target_fps, min_scale=None, max_scale=None):
+        return await self._run(
+            self._set_drs_target_fps, str(appid), target_fps,
+            None if min_scale is None else float(min_scale),
+            None if max_scale is None else float(max_scale),
+        )
+
     def _set_fsr4_gpu_fallback(self, appid, gpu_only):
         want = {"npu": 0, "npuexact": None, "npugpu": 1} if gpu_only else {"npu": 2, "npuexact": 1, "npugpu": None}
         lv = self.live.set(appid, want)
@@ -1564,10 +1627,10 @@ class Plugin:
                 resolution = off_res["resolution"]
         nx = getattr(self, "npu_extra", None)
         if nx is not None:
-            cur_launch = nx.apply(appid, cur_launch, sr="off", fg=False)
+            cur_launch = nx.apply(appid, cur_launch, sr="off", fg=False, fg_engine="auto", vrs_mode="off")
             if resolution is None:
                 resolution = "Default"
-        self.live.set(appid, {"fastgrid": None, "npuexact": None})
+        self.live.set(appid, {"fastgrid": None, "npuexact": None, "drs_target_fps": None, "drs_min_scale": None, "drs_max_scale": None})
         if self.s3.get_override(appid) != {"exe": None, "proxy_dll": None}:
             self.s3.set_override(appid, exe=None, proxy_dll=None)
         if self.s3.get_nvidia_spoof(appid) != "auto":
@@ -1595,7 +1658,7 @@ class Plugin:
                          fg_reflex=None, fg_crt_beam=None, fg_hud_auto=None, fg_hud_offset=None,
                          fg_hud_debug=None, fg_crop_4x3=None, fg_hw_pacing=None, compare=None,
                          ac_auto_switch=None, sr_deblock=None, esports_bypass=None,
-                         fg_depth_guide=None):
+                         fg_depth_guide=None, fg_engine=None, vrs_mode=None):
         if launch_options is None:
             raise RuntimeError(sgsr3.NOT_READ)
         nx = getattr(self, "npu_extra", None)
@@ -1604,7 +1667,8 @@ class Plugin:
         scan = self.s3.scan(appid)
         enabling_sr = sr is not None and str(sr).strip().lower() != "off"
         enabling_fg = fg is True
-        if (enabling_sr or enabling_fg) and scan.get("anticheat") and not self._ac_override(appid):
+        enabling_vrs = vrs_mode is not None and npu_extra.normalize_vrs_mode(vrs_mode) != "off"
+        if (enabling_sr or enabling_fg or enabling_vrs) and scan.get("anticheat") and not self._ac_override(appid):
             raise RuntimeError(f"anti-cheat in the game ({', '.join(scan['anticheat'])}), Vela is not enabled")
         s3_st = self.s3.status(appid)
         s3_on = bool(s3_st.get("installed"))
@@ -1631,6 +1695,8 @@ class Plugin:
             sr_deblock=sr_deblock,
             esports_bypass=esports_bypass,
             fg_depth_guide=fg_depth_guide,
+            fg_engine=fg_engine,
+            vrs_mode=vrs_mode,
         )
         if isinstance(new_launch, str):
             self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: new_launch}
@@ -1842,7 +1908,8 @@ class Plugin:
     async def apply_npu_waves(self, appid, launch_options, fg_reflex=None, fg_crt_beam=None,
                               fg_hud_auto=None, fg_hud_offset=None, fg_hud_debug=None,
                               fg_crop_4x3=None, fg_hw_pacing=None, compare=None, ac_auto_switch=None,
-                              sr_deblock=None, esports_bypass=None, fg_depth_guide=None):
+                              sr_deblock=None, esports_bypass=None, fg_depth_guide=None,
+                              fg_engine=None, vrs_mode=None):
         return await self._run(
             self._apply_npu_extra, str(appid), launch_options,
             None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
@@ -1858,6 +1925,8 @@ class Plugin:
             None if sr_deblock is None else int(sr_deblock),
             None if esports_bypass is None else bool(esports_bypass),
             None if fg_depth_guide is None else str(fg_depth_guide),
+            None if fg_engine is None else str(fg_engine),
+            None if vrs_mode is None else str(vrs_mode),
         )
 
     def _fix_conflict(self, appid, tokens, launch_options):

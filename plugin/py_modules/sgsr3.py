@@ -1528,7 +1528,7 @@ def run_api(text, created):
 
 
 _RX_LLVMPIPE_ADAPTER = re.compile(r"(?:Adapter Desc|Using adapter|Selected(?: GPU)?):[^\n]*llvmpipe", re.I)
-_RX_VK_LOG = re.compile(r"NVSDK_NGX_VULKAN_Init|hkvkCreateSwapchainKHR|Upscalers\.VulkanUpscaler|Creating Vulkan", re.I)
+_RX_VK_LOG = re.compile(r"NVSDK_NGX_VULKAN_Init|hkvkCreateSwapchainKHR|Creating Vulkan", re.I)
 _RX_DX12_LOG = re.compile(r"hkD3D12CreateDevice|creating Dx12 swapchain|NVSDK_NGX_D3D12_Init", re.I)
 _RX_DX11_LOG = re.compile(r"hkD3D11CreateDevice|creating Dx11 swapchain|NVSDK_NGX_D3D11_Init", re.I)
 _RX_RDR2_API = re.compile(r"<API>\s*kSettingAPI_(Vulkan|DX12)\s*</API>", re.I)
@@ -1580,6 +1580,64 @@ def rdr2_system_xml(prefix):
     api = ma.group(1).lower() if ma else None
     idx = int(mi.group(1)) if mi else None
     return api, idx
+
+
+_RX_AUTODRS_STATUS = re.compile(
+    r"Auto-DRS:\s+(off|armed|active|game static)(?:\s*\(([^)\r\n]*)\))?",
+)
+_RX_AUTODRS_DETAIL = re.compile(
+    r"target\s+(\d+)\s+fps,\s*scale\s+([\d.]+)x\.\.([\d.]+)x,\s*cur\s+([\d.]+)x",
+)
+_RX_AUTODRS_RATIO = re.compile(
+    r"Auto-DRS:\s+ratio\s+([\d.]+)x\s*->\s*([\d.]+)x\s*\(ewma\s+([\d.]+)\s*ms,\s*target\s+([\d.]+)\s*ms\)",
+)
+
+
+def parse_auto_drs(text):
+    """Parse Auto-DRS live status lines from OptiScaler.log (fork patch 0082, VelaAutoDrs.h)."""
+    if not text or "Auto-DRS:" not in text:
+        return None
+    matches = list(_RX_AUTODRS_STATUS.finditer(text))
+    if not matches:
+        return None
+    last = matches[-1]
+    raw_state = last.group(1)
+    detail = (last.group(2) or "").strip()
+    state = "game_static" if raw_state == "game static" else raw_state
+    target_fps = None
+    min_scale = None
+    max_scale = None
+    ratio = None
+    ewma_ms = None
+    fps = None
+    reason = None
+    if state in ("armed", "active") and detail:
+        dm = _RX_AUTODRS_DETAIL.search(detail)
+        if dm:
+            target_fps = int(dm.group(1))
+            min_scale = float(dm.group(2))
+            max_scale = float(dm.group(3))
+            ratio = float(dm.group(4))
+    elif state == "game_static":
+        reason = detail or "not polling DRS"
+    if state == "active":
+        ratios = list(_RX_AUTODRS_RATIO.finditer(text, last.end()))
+        if ratios:
+            rm = ratios[-1]
+            ratio = float(rm.group(2))
+            ewma_ms = float(rm.group(3))
+            if ewma_ms > 0.0:
+                fps = round(1000.0 / ewma_ms, 1)
+    return {
+        "state": state,
+        "target_fps": target_fps,
+        "min_scale": min_scale,
+        "max_scale": max_scale,
+        "ratio": ratio,
+        "ewma_ms": ewma_ms,
+        "fps": fps,
+        "reason": reason,
+    }
 
 
 def log_summary(path, since=0.0):
@@ -1702,6 +1760,7 @@ def log_summary(path, since=0.0):
         "observed_api": observed_api(text),
         "llvmpipe": log_llvmpipe(text),
         "out_format": bool(_RX_OUT_FORMAT.search(text)),
+        "auto_drs": parse_auto_drs(text),
     }
 
 

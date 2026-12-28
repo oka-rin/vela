@@ -12,6 +12,7 @@ key lossy and the model fsr4lite are never written again. The values are kept in
 the /tmp files again when it loads. A key that is not set leaves the launch settings (OptiScaler.ini, launch options).
 """
 import json
+import math
 import os
 import re
 
@@ -48,6 +49,10 @@ FAST_UP15 = (0, 1)
 # FSR 4 Fast fractional neural grid (provider fv_npu.hpp fast_grid_setting): 0=Auto, 1080=1920x1080, 900=1600x900,
 # 810=1440x810, 720=1280x720, 648=1152x648, 540=960x540. Read live by amd_fidelityfx_upscaler_vk.dll from /tmp/vela-live/<appid>.ini.
 FAST_GRID = (0, 1080, 900, 810, 720, 648, 540)
+# Closed-loop Auto-DRS (fork patch 0082, VelaAutoDrs.h + VelaLive.h): live target FPS and render scale bounds.
+DRS_TARGET_FPS = (0, 30, 40, 45, 60)
+DRS_DEFAULT_MIN_SCALE = 1.5
+DRS_DEFAULT_MAX_SCALE = 2.95
 
 
 def _tmp_line(line):
@@ -81,7 +86,44 @@ def clean(values):
                 out[k] = int(v)
         elif k == "npugpu" and str(v) == "1" and not isinstance(v, (float, bool)):
             out[k] = 1
+        elif k == "drs_target_fps" and str(v).isdigit() and not isinstance(v, (float, bool)) and int(v) in DRS_TARGET_FPS:
+            if int(v) != 0:
+                out[k] = int(v)
+        elif k in ("drs_min_scale", "drs_max_scale") and not isinstance(v, bool):
+            try:
+                fval = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fval) and 1.0 <= fval <= 3.0:
+                out[k] = round(fval, 2)
+    if "drs_target_fps" in out:
+        mn = out.get("drs_min_scale", DRS_DEFAULT_MIN_SCALE)
+        mx = out.get("drs_max_scale", DRS_DEFAULT_MAX_SCALE)
+        if mx < mn:
+            mx = mn
+        out["drs_min_scale"] = mn
+        out["drs_max_scale"] = mx
+    else:
+        out.pop("drs_min_scale", None)
+        out.pop("drs_max_scale", None)
     return out
+
+
+def _ensure_tmp_dir(path):
+    os.makedirs(path, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(path, 0o1777)
+        except OSError:
+            pass
+
+
+def _chmod_world_read(path):
+    if os.name == "posix":
+        try:
+            os.chmod(path, 0o644)
+        except OSError:
+            pass
 
 
 class Live:
@@ -128,10 +170,11 @@ class Live:
                 if os.path.exists(path):
                     os.remove(path)
                 return
-            os.makedirs(TMP_DIR, exist_ok=True)
+            _ensure_tmp_dir(TMP_DIR)
             tmp = path + ".new"
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write("".join(f"{k}={v}\n" for k, v in sorted(values.items())))
+            _chmod_world_read(tmp)
             os.replace(tmp, path)
         except OSError as e:
             self.log(f"live mirror {run_id}: {e}")
@@ -246,7 +289,7 @@ class Live:
         return back
 
     def _write_tmp(self, appid, values):
-        os.makedirs(TMP_DIR, exist_ok=True)
+        _ensure_tmp_dir(TMP_DIR)
         path = os.path.join(TMP_DIR, f"{appid}.ini")
         if not values:
             if os.path.exists(path):
@@ -256,6 +299,7 @@ class Live:
         tmp = path + ".new"
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(text)
+        _chmod_world_read(tmp)
         os.replace(tmp, path)
 
     def set(self, appid, patch):

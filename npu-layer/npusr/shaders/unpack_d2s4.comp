@@ -1,0 +1,276 @@
+#version 450
+// Vela Breakthrough 3: Unpack 4x Neural SR DepthToSpace output (Real-ESRGAN-x4v3 / QuickSRNet 4x: 480x270 -> 1920x1080)
+// Supports BOTH 48ch tight ([1, blkH, blkW, 48] = 3 uvec4/blk) and 64ch Crouton-aligned ([1, blkH, blkW, 64] = 4 uvec4/blk)!
+// Adreno 740/750/830 Wave128 (16x8 = 128 threads, zero-LDS direct path + 4,624 B LDS RCAS path -> 6+ WGs/SP!):
+// Includes #14 1px perimeter clamp, HDR10 PQ LUT (kHdrPq), and bimodal HUD-protected RCAS (kRcasOn).
+#if defined(GL_AMD_gpu_shader_half_float)
+#extension GL_AMD_gpu_shader_half_float : require
+#elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#else
+#error No FP16 extension
+#endif
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(constant_id = 0) const int kHdrPq  = 0;
+layout(constant_id = 1) const int kRcasOn = 1;
+
+layout(set = 0, binding = 0, std430) readonly buffer SrcD2S4 {
+    uvec4 data[];
+} uSrc;
+layout(set = 0, binding = 1) writeonly uniform image2D uDst;
+layout(set = 0, binding = 2) uniform sampler2D uPqLut;
+
+layout(push_constant) uniform PC {
+    int blkW;    // e.g. 480 (outW = blkW * 4 = 1920)
+    int blkH;    // e.g. 270 (outH = blkH * 4 = 1080)
+    int swapRB;  // bit0: R<->B swap, bit1: ST.2084 HDR10 PQ inverse, bit2: alpha=luma, bit3: 64ch Crouton stride (4 vs 3 uvec4)
+    int rcas;    // 0 = Off, 1 = Low, 2 = Medium, 3 = High
+} pc;
+
+// 8x4 output rows per pass? No: 16x8 threads * 4x4 px = 64x32 px -> 34*66*4 = 8,976 B > 8,192 B!
+// Solution: Process top 2 rows (ry=0..1) and bottom 2 rows (ry=2..3) in two compact 18x66 uint tiles (4,752 B <= 5,461 B -> 6 WGs/SP on a740!)
+shared uint sTile[18][66]; // 4,752 B!
+
+const f16vec3 kLuma = f16vec3(float16_t(0.299), float16_t(0.587), float16_t(0.114));
+
+vec3 pqLutLookup(vec3 x, float rowV) {
+    vec3 u = clamp(x, vec3(0.0), vec3(1.0)) * (511.0 / 512.0) + (0.5 / 512.0);
+    return vec3(
+        textureLod(uPqLut, vec2(u.r, rowV), 0.0).r,
+        textureLod(uPqLut, vec2(u.g, rowV), 0.0).r,
+        textureLod(uPqLut, vec2(u.b, rowV), 0.0).r
+    );
+}
+
+float16_t smoothsteph(float16_t e0, float16_t e1, float16_t x) {
+    float16_t u = clamp((x - e0) / (e1 - e0), float16_t(0.0), float16_t(1.0));
+    return u * u * (float16_t(3.0) - float16_t(2.0) * u);
+}
+
+f16vec3 unpackRgb(uint p) {
+    return f16vec3(unpackUnorm4x8(p).rgb);
+}
+
+uint packRgbLuma(uint p) {
+    float16_t l = dot(unpackRgb(p), kLuma);
+    uint l8 = uint(clamp(l, float16_t(0.0), float16_t(1.0)) * float16_t(255.0) + float16_t(0.5)) & 255u;
+    return (p & 0x00FFFFFFu) | (l8 << 24u);
+}
+
+float16_t unpackLuma(uint p) {
+    return float16_t((p >> 24u) & 255u) * float16_t(1.0 / 255.0);
+}
+
+float16_t toSigLuma(float16_t x) {
+    float16_t s = float16_t(2.0) * clamp(x, float16_t(0.0), float16_t(1.0)) - float16_t(1.0);
+    return s / max(float16_t(1.25) - abs(s), float16_t(0.25));
+}
+
+float16_t fromSigLuma(float16_t y) {
+    float16_t s = (float16_t(1.25) * y) / (float16_t(1.0) + abs(y));
+    return clamp(float16_t(0.5) + float16_t(0.5) * s, float16_t(0.0), float16_t(1.0));
+}
+
+// Unpack 4 RGB pixels (12 bytes) from 3 consecutive uints (w0, w1, w2)
+uvec4 unpack4RgbFrom3Uints(uint w0, uint w1, uint w2) {
+    uint p0 =  w0 & 0x00FFFFFFu;
+    uint p1 = (w0 >> 24u) | ((w1 & 0x0000FFFFu) << 8u);
+    uint p2 = (w1 >> 16u) | ((w2 & 0x000000FFu) << 16u);
+    uint p3 =  w2 >> 8u;
+    return uvec4(p0, p1, p2, p3);
+}
+
+void fetchBlock16(int cx, int cy, int stride, out uvec4 r0, out uvec4 r1, out uvec4 r2, out uvec4 r3) {
+    int base = (cy * pc.blkW + cx) * stride;
+    uvec4 a = uSrc.data[base + 0];
+    uvec4 b = uSrc.data[base + 1];
+    uvec4 c = uSrc.data[base + 2];
+    r0 = unpack4RgbFrom3Uints(a.x, a.y, a.z);
+    r1 = unpack4RgbFrom3Uints(a.w, b.x, b.y);
+    r2 = unpack4RgbFrom3Uints(b.z, b.w, c.x);
+    r3 = unpack4RgbFrom3Uints(c.y, c.z, c.w);
+}
+
+f16vec3 applyRcas(f16vec3 e, f16vec3 b, f16vec3 d, f16vec3 f, f16vec3 h,
+                  float16_t le, float16_t lb, float16_t ld, float16_t lf, float16_t lh,
+                  float16_t minLobe, float16_t thinMul, float16_t normMul) {
+    float16_t mn4 = min(min(lb, ld), min(lf, lh));
+    float16_t mx4 = max(max(lb, ld), max(lf, lh));
+    float16_t mn = min(mn4, le);
+    float16_t mx = max(mx4, le);
+    float16_t lRange = mx - mn;
+
+    float16_t hitMin = mn / max(float16_t(4.0) * mx4, float16_t(1e-3));
+    float16_t hitMax = (float16_t(1.0) - mx) / min(float16_t(4.0) * mn4 - float16_t(4.0), float16_t(-1e-3));
+    float16_t lobe = clamp(max(-hitMin, hitMax), minLobe, float16_t(0.0));
+
+    float16_t dH0 = ld - le, dH1 = lf - le;
+    float16_t dV0 = lb - le, dV1 = lh - le;
+    bool isThin = ((dH0 * dH1 > float16_t(0.0)) && (min(abs(dH0), abs(dH1)) > float16_t(0.25) * lRange)) ||
+                  ((dV0 * dV1 > float16_t(0.0)) && (min(abs(dV0), abs(dV1)) > float16_t(0.25) * lRange)) ||
+                  (abs(float16_t(4.0) * le - (lb + ld + lf + lh)) > float16_t(0.65) * lRange);
+
+    float16_t uiProtect = float16_t(0.0);
+    if (lRange > float16_t(0.28)) {
+        float16_t mid = float16_t(0.5) * (mn + mx), thr = lRange * float16_t(0.18);
+        int nx = ((abs(le - mid) > thr) ? 1 : 0) + ((abs(lb - mid) > thr) ? 1 : 0)
+               + ((abs(ld - mid) > thr) ? 1 : 0) + ((abs(lf - mid) > thr) ? 1 : 0) + ((abs(lh - mid) > thr) ? 1 : 0);
+        uiProtect = smoothsteph(float16_t(2.5), float16_t(4.8), float16_t(nx)) * smoothsteph(float16_t(0.28), float16_t(0.60), lRange);
+    }
+
+    float16_t contrastGate = smoothsteph(float16_t(0.022), float16_t(0.065), lRange);
+    lobe *= (isThin ? thinMul : normMul) * contrastGate * (float16_t(1.0) - uiProtect * float16_t(0.75));
+
+    float16_t se  = toSigLuma(le);
+    float16_t sNb = toSigLuma(lb) + toSigLuma(ld) + toSigLuma(lf) + toSigLuma(lh);
+    float16_t sSharp = (lobe * sNb + se) / max(float16_t(4.0) * lobe + float16_t(1.0), float16_t(1e-3));
+    float16_t lSharp = clamp(fromSigLuma(sSharp), mn, mx);
+    float16_t arStrength = smoothsteph(float16_t(0.22), float16_t(0.55), lRange) * float16_t(0.72);
+    lSharp = mix(lSharp, clamp(lSharp, mn4, mx4), arStrength);
+
+    f16vec3 mnRGB = min(min(min(b, d), min(f, h)), e);
+    f16vec3 mxRGB = max(max(max(b, d), max(f, h)), e);
+    f16vec3 sharp = (le > float16_t(0.04)) ? (e * (lSharp / le)) : (e + f16vec3(lSharp - le));
+    return clamp(sharp, mnRGB, mxRGB);
+}
+
+void storeRgb(ivec2 pos, f16vec3 c, ivec2 dstSz) {
+    if (pos.x >= dstSz.x || pos.y >= dstSz.y) return;
+    vec3 o = clamp(vec3(c), vec3(0.0), vec3(1.0));
+    if (kHdrPq != 0 && (pc.swapRB & 2) != 0) o = pqLutLookup(o, 0.75);
+    float a = ((pc.swapRB & 4) != 0) ? float(dot(f16vec3(o), kLuma)) : 1.0;
+    if ((pc.swapRB & 1) != 0) o = o.bgr;
+    imageStore(uDst, pos, vec4(o, a));
+}
+
+void main() {
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int bx = int(gl_GlobalInvocationID.x);
+    int by = int(gl_GlobalInvocationID.y);
+    bool inBounds = (bx < pc.blkW && by < pc.blkH);
+    ivec2 dstSz = imageSize(uDst);
+    int stride = ((pc.swapRB & 8) != 0) ? 4 : 3;
+
+    int ox = bx * 4;
+    int oy = by * 4;
+    int outW = min(pc.blkW * 4, dstSz.x);
+    int outH = min(pc.blkH * 4, dstSz.y);
+
+    int cx = min(bx, pc.blkW - 1);
+    int cy = min(by, pc.blkH - 1);
+    uvec4 r0, r1, r2, r3;
+    fetchBlock16(cx, cy, stride, r0, r1, r2, r3);
+
+    // #14 Border clamp: replicate 1px interior onto outer 1px perimeter
+    if (by == 0)                                 { r0 = r1; }
+    if (by == pc.blkH - 1 || oy + 3 >= outH - 1) { r3 = r2; }
+    if (bx == 0)                                 { r0.x = r0.y; r1.x = r1.y; r2.x = r2.y; r3.x = r3.y; }
+    if (bx == pc.blkW - 1 || ox + 3 >= outW - 1) { r0.w = r0.z; r1.w = r1.z; r2.w = r2.z; r3.w = r3.z; }
+
+    if (kRcasOn == 0 || pc.rcas <= 0) {
+        if (!inBounds) return;
+        uvec4 rows[4] = uvec4[4](r0, r1, r2, r3);
+        [[dont_unroll]] for (int ry = 0; ry < 4; ++ry) {
+            storeRgb(ivec2(ox + 0, oy + ry), unpackRgb(rows[ry].x), dstSz);
+            storeRgb(ivec2(ox + 1, oy + ry), unpackRgb(rows[ry].y), dstSz);
+            storeRgb(ivec2(ox + 2, oy + ry), unpackRgb(rows[ry].z), dstSz);
+            storeRgb(ivec2(ox + 3, oy + ry), unpackRgb(rows[ry].w), dstSz);
+        }
+        return;
+    }
+
+    float16_t minLobe = (pc.rcas == 1) ? float16_t(-0.12) : ((pc.rcas >= 3) ? float16_t(-0.24) : float16_t(-0.18));
+    float16_t thinMul = (pc.rcas == 1) ? float16_t(0.14)  : ((pc.rcas >= 3) ? float16_t(0.36)  : float16_t(0.25));
+    float16_t normMul = (pc.rcas == 1) ? float16_t(0.28)  : ((pc.rcas >= 3) ? float16_t(0.82)  : float16_t(0.55));
+
+    // Fetch left/right 1-px neighbor columns for halo (only lx==0 / lx==15 execute)
+    uvec4 lCol = uvec4(r0.x, r1.x, r2.x, r3.x);
+    if (lx == 0 && cx > 0) {
+        uvec4 lr0, lr1, lr2, lr3;
+        fetchBlock16(cx - 1, cy, stride, lr0, lr1, lr2, lr3);
+        lCol = uvec4(lr0.w, lr1.w, lr2.w, lr3.w);
+    }
+    uvec4 rCol = uvec4(r0.w, r1.w, r2.w, r3.w);
+    if (lx == 15 && cx < pc.blkW - 1) {
+        uvec4 rr0, rr1, rr2, rr3;
+        fetchBlock16(cx + 1, cy, stride, rr0, rr1, rr2, rr3);
+        rCol = uvec4(rr0.x, rr1.x, rr2.x, rr3.x);
+    }
+
+    // Two-pass 16-row tiled RCAS (ly 0..3 -> 16 rows in pass 0; ly 4..7 -> 16 rows in pass 1; 4,752 B LDS!)
+    [[dont_unroll]] for (int halfPass = 0; halfPass < 2; ++halfPass) {
+        int lyBase = halfPass * 4;
+        bool inHalf = (ly >= lyBase && ly < lyBase + 4);
+        int sx = lx * 4 + 1;
+        if (inHalf) {
+            int sy = (ly - lyBase) * 4 + 1;
+            sTile[sy + 0][sx + 0] = packRgbLuma(r0.x); sTile[sy + 0][sx + 1] = packRgbLuma(r0.y);
+            sTile[sy + 0][sx + 2] = packRgbLuma(r0.z); sTile[sy + 0][sx + 3] = packRgbLuma(r0.w);
+            sTile[sy + 1][sx + 0] = packRgbLuma(r1.x); sTile[sy + 1][sx + 1] = packRgbLuma(r1.y);
+            sTile[sy + 1][sx + 2] = packRgbLuma(r1.z); sTile[sy + 1][sx + 3] = packRgbLuma(r1.w);
+            sTile[sy + 2][sx + 0] = packRgbLuma(r2.x); sTile[sy + 2][sx + 1] = packRgbLuma(r2.y);
+            sTile[sy + 2][sx + 2] = packRgbLuma(r2.z); sTile[sy + 2][sx + 3] = packRgbLuma(r2.w);
+            sTile[sy + 3][sx + 0] = packRgbLuma(r3.x); sTile[sy + 3][sx + 1] = packRgbLuma(r3.y);
+            sTile[sy + 3][sx + 2] = packRgbLuma(r3.z); sTile[sy + 3][sx + 3] = packRgbLuma(r3.w);
+
+            if (lx == 0) {
+                sTile[sy + 0][0] = packRgbLuma(lCol.x); sTile[sy + 1][0] = packRgbLuma(lCol.y);
+                sTile[sy + 2][0] = packRgbLuma(lCol.z); sTile[sy + 3][0] = packRgbLuma(lCol.w);
+            }
+            if (lx == 15) {
+                sTile[sy + 0][65] = packRgbLuma(rCol.x); sTile[sy + 1][65] = packRgbLuma(rCol.y);
+                sTile[sy + 2][65] = packRgbLuma(rCol.z); sTile[sy + 3][65] = packRgbLuma(rCol.w);
+            }
+            if (ly == lyBase) {
+                if (cy == 0) {
+                    for (int k = 0; k < 4; ++k) sTile[0][sx + k] = sTile[1][sx + k];
+                } else {
+                    uvec4 ur0, ur1, ur2, ur3;
+                    fetchBlock16(cx, cy - 1, stride, ur0, ur1, ur2, ur3);
+                    sTile[0][sx + 0] = packRgbLuma(ur3.x); sTile[0][sx + 1] = packRgbLuma(ur3.y);
+                    sTile[0][sx + 2] = packRgbLuma(ur3.z); sTile[0][sx + 3] = packRgbLuma(ur3.w);
+                }
+            }
+            if (ly == lyBase + 3) {
+                if (cy == pc.blkH - 1) {
+                    for (int k = 0; k < 4; ++k) sTile[17][sx + k] = sTile[16][sx + k];
+                } else {
+                    uvec4 dr0, dr1, dr2, dr3;
+                    fetchBlock16(cx, cy + 1, stride, dr0, dr1, dr2, dr3);
+                    sTile[17][sx + 0] = packRgbLuma(dr0.x); sTile[17][sx + 1] = packRgbLuma(dr0.y);
+                    sTile[17][sx + 2] = packRgbLuma(dr0.z); sTile[17][sx + 3] = packRgbLuma(dr0.w);
+                }
+            }
+        }
+        barrier();
+
+        if (inHalf && inBounds) {
+            int sy = (ly - lyBase) * 4 + 1;
+            [[dont_unroll]] for (int ry = 0; ry < 4; ++ry) {
+                int py = oy + ry;
+                int ty = sy + ry;
+                bool yOk = (py > 0 && py < outH - 1);
+                [[dont_unroll]] for (int rx = 0; rx < 4; ++rx) {
+                    int px = ox + rx;
+                    int tx = sx + rx;
+                    uint pe = sTile[ty][tx];
+                    f16vec3 ce = unpackRgb(pe);
+                    if (yOk && px > 0 && px < outW - 1) {
+                        uint pb = sTile[ty - 1][tx], pd = sTile[ty][tx - 1], pf = sTile[ty][tx + 1], ph = sTile[ty + 1][tx];
+                        ce = applyRcas(
+                            ce, unpackRgb(pb), unpackRgb(pd), unpackRgb(pf), unpackRgb(ph),
+                            unpackLuma(pe), unpackLuma(pb), unpackLuma(pd), unpackLuma(pf), unpackLuma(ph),
+                            minLobe, thinMul, normMul
+                        );
+                    }
+                    storeRgb(ivec2(px, py), ce, dstSz);
+                }
+            }
+        }
+        barrier();
+    }
+}

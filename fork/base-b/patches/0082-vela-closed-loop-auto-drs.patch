@@ -1,0 +1,1713 @@
+From c8035395b9838dd010d24329fc37ee13b39cee75 Mon Sep 17 00:00:00 2001
+From: Vela <vela@local>
+Date: Mon, 28 Dec 2026 00:50:56 +0100
+Subject: [PATCH 82/82] vela: opt-in closed-loop Auto-DRS target-FPS controller
+
+Adds VelaAutoDrs.h implementing opt-in closed-loop Dynamic Resolution Scaling
+driven live from /tmp/vela-live/<appid>.ini (drs_target_fps=0 default off,
+drs_min_scale=1.5, drs_max_scale=3.0) with zero backend recreation:
+
+- Lightweight EWMA frame-time tracker (alpha=0.20, ignores pauses/hitches
+  outside 1..250 ms and secondary mini-viewports) + asymmetric hysteresis:
+  * Fast scale-down (+5% ratio) after 3 consecutive frames >108% target ms
+  * Slow scale-up (-3% ratio) only after 25 consecutive frames with >=18%
+    headroom (<=82% EWMA and <=92% instantaneous ms)
+  * Asymmetric 82%..108% deadband + post-step pipeline settle cooldown
+    prevents resolution pumping/oscillation
+- Live DRS polling auto-detection: confirms per-frame polling ('Auto-DRS:
+  active') vs static games ('Auto-DRS: game static (not polling DRS)' or
+  'ignoring DRS response') without ever forcing swapchain/RT recreates.
+- Wired into DLSS/DLSSD, XeSS, FFX API (DX12/Exe/VK), and FSR2/FSR3 optimal
+  resolution query hooks, plus DX12/DX11/VK evaluate frame timers.
+- Zero FSR 4 NPU graph reload or context recreate: sizes non-Lite FSR 4
+  maxRenderSize ceiling to drs_min_scale at init and softly caps FSR 4 NPU
+  effective max scale at 2.95x (< 2.99x ultraperf graph-switch boundary;
+  VELA_DRS_ALLOW_UP_SWITCH=1 opts out).
+---
+ OptiScaler/NVNGX_Parameter.cpp                | 159 ++--
+ OptiScaler/inputs/FSR2_Dx11.cpp               |  18 +-
+ OptiScaler/inputs/FSR2_Dx12.cpp               |  18 +-
+ OptiScaler/inputs/FSR2_Vk.cpp                 |  18 +-
+ OptiScaler/inputs/FSR3_Dx12.cpp               |  23 +-
+ OptiScaler/inputs/FfxApiExe_Dx12.cpp          |  45 +-
+ OptiScaler/inputs/FfxApi_Dx12.cpp             |  45 +-
+ OptiScaler/inputs/FfxApi_Vk.cpp               |  45 +-
+ OptiScaler/inputs/NVNGX_DLSS_Dx11.cpp         |  15 +
+ OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp         |  15 +-
+ OptiScaler/inputs/NVNGX_DLSS_Vk.cpp           |  13 +
+ OptiScaler/inputs/XeSS_Common.cpp             |  36 +
+ OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp |  19 +-
+ .../upscalers/sgsr3/SGSR3Feature_Dx12.cpp     |  22 +-
+ OptiScaler/upscalers/sgsr3/VelaAutoDrs.h      | 705 ++++++++++++++++++
+ OptiScaler/upscalers/sgsr3/VelaLive.h         |  24 +-
+ 16 files changed, 1095 insertions(+), 125 deletions(-)
+ create mode 100644 OptiScaler/upscalers/sgsr3/VelaAutoDrs.h
+
+diff --git a/OptiScaler/NVNGX_Parameter.cpp b/OptiScaler/NVNGX_Parameter.cpp
+index cafc9e68..5b2f8f6b 100644
+--- a/OptiScaler/NVNGX_Parameter.cpp
++++ b/OptiScaler/NVNGX_Parameter.cpp
+@@ -8,6 +8,7 @@
+ #include <misc/IdentifyGpu.h>
+ #include <framegen/nvngx/Nvngx_FG.h>
+ #include <upscalers/nvngx/Nvngx_RR.h>
++#include <upscalers/sgsr3/VelaAutoDrs.h>
+ 
+ /// @brief Calculates the resolution scaling ratio override based on the provided quality level and current
+ /// configuration.
+@@ -421,9 +422,19 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_DLSS_GetOptimalSettingsCallback(NVSDK_NGX_
+ 
+     LOG_DEBUG("Display Resolution: {0}x{1}", Width, Height);
+ 
+-    const std::optional<float> QualityRatio = GetQualityOverrideRatio(enumPQValue);
++    VelaAutoDrs::Bounds autoDrsBounds {};
++    const bool autoDrsActive = VelaAutoDrs::GetDynamicBounds(Width, Height, autoDrsBounds);
+ 
+-    if (QualityRatio.has_value())
++    const std::optional<float> QualityRatio =
++        autoDrsActive ? std::optional<float>(autoDrsBounds.ratio) : GetQualityOverrideRatio(enumPQValue);
++
++    if (autoDrsActive)
++    {
++        OutWidth = autoDrsBounds.optW;
++        OutHeight = autoDrsBounds.optH;
++        scalingRatio = Width > 0 ? ((float) OutWidth / (float) Width) : (1.0f / autoDrsBounds.ratio);
++    }
++    else if (QualityRatio.has_value())
+     {
+         OutHeight = (unsigned int) ((float) Height / QualityRatio.value());
+         OutWidth = (unsigned int) ((float) Width / QualityRatio.value());
+@@ -479,7 +490,7 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_DLSS_GetOptimalSettingsCallback(NVSDK_NGX_
+         }
+     }
+ 
+-    if (Config::Instance()->RoundInternalResolution.has_value())
++    if (!autoDrsActive && Config::Instance()->RoundInternalResolution.has_value())
+     {
+         OutHeight -= OutHeight % Config::Instance()->RoundInternalResolution.value();
+         OutWidth -= OutWidth % Config::Instance()->RoundInternalResolution.value();
+@@ -491,57 +502,67 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_DLSS_GetOptimalSettingsCallback(NVSDK_NGX_
+     InParams->Set(NVSDK_NGX_Parameter_OutWidth, OutWidth);
+     InParams->Set(NVSDK_NGX_Parameter_OutHeight, OutHeight);
+ 
+-    // DRS minimum resolution
+-    if (Config::Instance()->DrsMinOverrideEnabled.value_or_default() || enumPQValue == NVSDK_NGX_PerfQuality_Value_DLAA)
++    if (autoDrsActive)
+     {
+-        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, OutWidth);
+-        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, OutHeight);
++        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, autoDrsBounds.minW);
++        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, autoDrsBounds.minH);
++        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, autoDrsBounds.maxW);
++        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, autoDrsBounds.maxH);
+     }
+     else
+     {
+-        if (Config::Instance()->ExtendedLimits.value_or_default() && OutWidth > Width)
++        // DRS minimum resolution
++        if (Config::Instance()->DrsMinOverrideEnabled.value_or_default() || enumPQValue == NVSDK_NGX_PerfQuality_Value_DLAA)
+         {
+             InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, OutWidth);
+             InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, OutHeight);
+         }
+         else
+         {
+-            // DLSS normally only supports DRS in range of 0.5 and 1.0
+-            auto drsMinWidth = (unsigned int) ((float) Width * 0.5f);
+-            auto drsMinHeight = (unsigned int) ((float) Height * 0.5f);
+-
+-            if (OutWidth < drsMinWidth || OutHeight < drsMinHeight)
++            if (Config::Instance()->ExtendedLimits.value_or_default() && OutWidth > Width)
+             {
+                 InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, OutWidth);
+                 InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, OutHeight);
+             }
+             else
+             {
+-                InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, drsMinWidth);
+-                InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, drsMinHeight);
++                // DLSS normally only supports DRS in range of 0.5 and 1.0
++                auto drsMinWidth = (unsigned int) ((float) Width * 0.5f);
++                auto drsMinHeight = (unsigned int) ((float) Height * 0.5f);
++
++                if (OutWidth < drsMinWidth || OutHeight < drsMinHeight)
++                {
++                    InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, OutWidth);
++                    InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, OutHeight);
++                }
++                else
++                {
++                    InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, drsMinWidth);
++                    InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, drsMinHeight);
++                }
+             }
+         }
+-    }
+ 
+-    // DRS maximum resolution
+-    const bool ratioForced = Config::Instance()->UpscaleRatioOverrideEnabled.value_or_default() && QualityRatio.has_value();
++        // DRS maximum resolution
++        const bool ratioForced = Config::Instance()->UpscaleRatioOverrideEnabled.value_or_default() && QualityRatio.has_value();
+ 
+-    if (Config::Instance()->DrsMaxOverrideEnabled.value_or_default() || ratioForced)
+-    {
+-        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, OutWidth);
+-        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, OutHeight);
+-    }
+-    else
+-    {
+-        if (Config::Instance()->ExtendedLimits.value_or_default() && OutWidth > Width)
++        if (Config::Instance()->DrsMaxOverrideEnabled.value_or_default() || ratioForced)
+         {
+             InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, OutWidth);
+             InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, OutHeight);
+         }
+         else
+         {
+-            InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, Width);
+-            InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, Height);
++            if (Config::Instance()->ExtendedLimits.value_or_default() && OutWidth > Width)
++            {
++                InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, OutWidth);
++                InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, OutHeight);
++            }
++            else
++            {
++                InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, Width);
++                InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, Height);
++            }
+         }
+     }
+ 
+@@ -578,9 +599,19 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_DLSSD_GetOptimalSettingsCallback(NVSDK_NGX
+ 
+     LOG_DEBUG("Display Resolution: {0}x{1}", Width, Height);
+ 
+-    const std::optional<float> QualityRatio = GetQualityOverrideRatio(enumPQValue);
++    VelaAutoDrs::Bounds autoDrsBounds {};
++    const bool autoDrsActive = VelaAutoDrs::GetDynamicBounds(Width, Height, autoDrsBounds);
+ 
+-    if (QualityRatio.has_value())
++    const std::optional<float> QualityRatio =
++        autoDrsActive ? std::optional<float>(autoDrsBounds.ratio) : GetQualityOverrideRatio(enumPQValue);
++
++    if (autoDrsActive)
++    {
++        OutWidth = autoDrsBounds.optW;
++        OutHeight = autoDrsBounds.optH;
++        scalingRatio = Width > 0 ? ((float) OutWidth / (float) Width) : (1.0f / autoDrsBounds.ratio);
++    }
++    else if (QualityRatio.has_value())
+     {
+         OutHeight = (unsigned int) ((float) Height / QualityRatio.value());
+         OutWidth = (unsigned int) ((float) Width / QualityRatio.value());
+@@ -636,7 +667,7 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_DLSSD_GetOptimalSettingsCallback(NVSDK_NGX
+         }
+     }
+ 
+-    if (Config::Instance()->RoundInternalResolution.has_value())
++    if (!autoDrsActive && Config::Instance()->RoundInternalResolution.has_value())
+     {
+         OutHeight -= OutHeight % Config::Instance()->RoundInternalResolution.value();
+         OutWidth -= OutWidth % Config::Instance()->RoundInternalResolution.value();
+@@ -647,47 +678,57 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_DLSSD_GetOptimalSettingsCallback(NVSDK_NGX
+     InParams->Set(NVSDK_NGX_Parameter_OutWidth, OutWidth);
+     InParams->Set(NVSDK_NGX_Parameter_OutHeight, OutHeight);
+ 
+-    // DRS minimum resolution
+-    if (Config::Instance()->DrsMinOverrideEnabled.value_or_default())
++    if (autoDrsActive)
+     {
+-        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, OutWidth);
+-        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, OutHeight);
+-    }
+-    else if (enumPQValue == NVSDK_NGX_PerfQuality_Value_DLAA)
+-    {
+-        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, Width);
+-        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, Height);
++        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, autoDrsBounds.minW);
++        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, autoDrsBounds.minH);
++        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, autoDrsBounds.maxW);
++        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, autoDrsBounds.maxH);
+     }
+     else
+     {
+-        // DLSS normally only supports DRS in range of 0.5 and 1.0
+-        auto drsMinWidth = (unsigned int) ((float) Width * 0.5f);
+-        auto drsMinHeight = (unsigned int) ((float) Height * 0.5f);
+-
+-        if (OutWidth < drsMinWidth || OutHeight < drsMinHeight)
++        // DRS minimum resolution
++        if (Config::Instance()->DrsMinOverrideEnabled.value_or_default())
+         {
+             InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, OutWidth);
+             InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, OutHeight);
+         }
++        else if (enumPQValue == NVSDK_NGX_PerfQuality_Value_DLAA)
++        {
++            InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, Width);
++            InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, Height);
++        }
+         else
+         {
+-            InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, drsMinWidth);
+-            InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, drsMinHeight);
++            // DLSS normally only supports DRS in range of 0.5 and 1.0
++            auto drsMinWidth = (unsigned int) ((float) Width * 0.5f);
++            auto drsMinHeight = (unsigned int) ((float) Height * 0.5f);
++
++            if (OutWidth < drsMinWidth || OutHeight < drsMinHeight)
++            {
++                InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, OutWidth);
++                InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, OutHeight);
++            }
++            else
++            {
++                InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, drsMinWidth);
++                InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, drsMinHeight);
++            }
+         }
+-    }
+ 
+-    // DRS maximum resolution
+-    const bool ratioForced = Config::Instance()->UpscaleRatioOverrideEnabled.value_or_default() && QualityRatio.has_value();
++        // DRS maximum resolution
++        const bool ratioForced = Config::Instance()->UpscaleRatioOverrideEnabled.value_or_default() && QualityRatio.has_value();
+ 
+-    if (Config::Instance()->DrsMaxOverrideEnabled.value_or_default() || ratioForced)
+-    {
+-        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, OutWidth);
+-        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, OutHeight);
+-    }
+-    else
+-    {
+-        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, Width);
+-        InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, Height);
++        if (Config::Instance()->DrsMaxOverrideEnabled.value_or_default() || ratioForced)
++        {
++            InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, OutWidth);
++            InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, OutHeight);
++        }
++        else
++        {
++            InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, Width);
++            InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, Height);
++        }
+     }
+ 
+     InParams->Set(NVSDK_NGX_Parameter_SizeInBytes, Width * Height * 31);
+diff --git a/OptiScaler/inputs/FSR2_Dx11.cpp b/OptiScaler/inputs/FSR2_Dx11.cpp
+index af69b0c1..46ab07b1 100644
+--- a/OptiScaler/inputs/FSR2_Dx11.cpp
++++ b/OptiScaler/inputs/FSR2_Dx11.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include "fsr2/ffx_fsr2.h"
+ #include "fsr2/dx11/ffx_fsr2_dx11.h"
++#include <upscalers/sgsr3/VelaAutoDrs.h>
+ 
+ typedef FfxErrorCode (*PFN_ffxFsr2ContextCreate)(FfxFsr2Context* context,
+                                                  const FfxFsr2ContextDescription* contextDescription);
+@@ -397,7 +398,10 @@ static float ffxFsr2GetUpscaleRatioFromQualityMode_Dx11(FfxFsr2QualityMode quali
+ {
+     LOG_DEBUG("");
+ 
+-    auto ratio = GetQualityOverrideRatioFfx(qualityMode).value_or(qualityRatios[(UINT) qualityMode]);
++    const auto autoDrs = VelaAutoDrs::QueryRatio(0u, 0u);
++    auto ratio = autoDrs.has_value()
++                     ? autoDrs.value()
++                     : GetQualityOverrideRatioFfx(qualityMode).value_or(qualityRatios[(UINT) qualityMode]);
+     LOG_DEBUG("Quality mode: {}, Upscale ratio: {}", (UINT) qualityMode, ratio);
+     return ratio;
+ }
+@@ -408,6 +412,18 @@ static FfxErrorCode ffxFsr2GetRenderResolutionFromQualityMode_Dx11(uint32_t* ren
+ {
+     LOG_DEBUG("");
+ 
++    VelaAutoDrs::Bounds autoDrsBounds {};
++    if (VelaAutoDrs::GetDynamicBounds(displayWidth, displayHeight, autoDrsBounds))
++    {
++        if (renderHeight != nullptr)
++            *renderHeight = autoDrsBounds.optH;
++        if (renderWidth != nullptr)
++            *renderWidth = autoDrsBounds.optW;
++        if (renderWidth != nullptr && renderHeight != nullptr)
++            return FFX_OK;
++        return FFX_ERROR_INVALID_ARGUMENT;
++    }
++
+     auto ratio = GetQualityOverrideRatioFfx(qualityMode).value_or(qualityRatios[(UINT) qualityMode]);
+ 
+     if (renderHeight != nullptr)
+diff --git a/OptiScaler/inputs/FSR2_Dx12.cpp b/OptiScaler/inputs/FSR2_Dx12.cpp
+index ea81e3d4..a8aba1e9 100644
+--- a/OptiScaler/inputs/FSR2_Dx12.cpp
++++ b/OptiScaler/inputs/FSR2_Dx12.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include "fsr2_212/ffx_fsr2.h"
+ #include "fsr2_212/dx12/ffx_fsr2_dx12.h"
++#include <upscalers/sgsr3/VelaAutoDrs.h>
+ 
+ // Tiny Tina's Wonderland
+ typedef struct FfxResourceTiny
+@@ -1037,7 +1038,10 @@ static float ffxFsr2GetUpscaleRatioFromQualityMode_Dx12(Fsr212::FfxFsr2QualityMo
+ {
+     LOG_DEBUG("");
+ 
+-    auto ratio = GetQualityOverrideRatioFfx(qualityMode).value_or(qualityRatios[(UINT) qualityMode]);
++    const auto autoDrs = VelaAutoDrs::QueryRatio(0u, 0u);
++    auto ratio = autoDrs.has_value()
++                     ? autoDrs.value()
++                     : GetQualityOverrideRatioFfx(qualityMode).value_or(qualityRatios[(UINT) qualityMode]);
+ 
+     // FSR 2 didn't have an official Native AA so some games dislike the 1.0 ratio
+     if (ratio == 1.0f)
+@@ -1053,6 +1057,18 @@ ffxFsr2GetRenderResolutionFromQualityMode_Dx12(uint32_t* renderWidth, uint32_t*
+ {
+     LOG_DEBUG("");
+ 
++    VelaAutoDrs::Bounds autoDrsBounds {};
++    if (VelaAutoDrs::GetDynamicBounds(displayWidth, displayHeight, autoDrsBounds))
++    {
++        if (renderHeight != nullptr)
++            *renderHeight = autoDrsBounds.optH;
++        if (renderWidth != nullptr)
++            *renderWidth = autoDrsBounds.optW;
++        if (renderWidth != nullptr && renderHeight != nullptr)
++            return Fsr212::FFX_OK;
++        return Fsr212::FFX_ERROR_INVALID_ARGUMENT;
++    }
++
+     auto ratio = GetQualityOverrideRatioFfx(qualityMode).value_or(qualityRatios[(UINT) qualityMode]);
+ 
+     if (renderHeight != nullptr)
+diff --git a/OptiScaler/inputs/FSR2_Vk.cpp b/OptiScaler/inputs/FSR2_Vk.cpp
+index d94bff2d..b2df94f8 100644
+--- a/OptiScaler/inputs/FSR2_Vk.cpp
++++ b/OptiScaler/inputs/FSR2_Vk.cpp
+@@ -19,6 +19,7 @@
+ #include <nvsdk_ngx_vk.h>
+ #include <nvsdk_ngx_helpers_vk.h>
+ #include <misc/DeferredRelease.h>
++#include <upscalers/sgsr3/VelaAutoDrs.h>
+ 
+ typedef FfxErrorCode (*PFN_ffxFsr2ContextCreate)(FfxFsr2Context* context,
+                                                  const FfxFsr2ContextDescription* contextDescription);
+@@ -608,7 +609,10 @@ static float ffxFsr2GetUpscaleRatioFromQualityMode_Vk(FfxFsr2QualityMode quality
+ {
+     LOG_DEBUG("");
+ 
+-    auto ratio = GetQualityOverrideRatioFfx(qualityMode).value_or(qualityRatios[(UINT) qualityMode]);
++    const auto autoDrs = VelaAutoDrs::QueryRatio(0u, 0u);
++    auto ratio = autoDrs.has_value()
++                     ? autoDrs.value()
++                     : GetQualityOverrideRatioFfx(qualityMode).value_or(qualityRatios[(UINT) qualityMode]);
+     LOG_DEBUG("Quality mode: {}, Upscale ratio: {}", (UINT) qualityMode, ratio);
+     return ratio;
+ }
+@@ -619,6 +623,18 @@ static FfxErrorCode ffxFsr2GetRenderResolutionFromQualityMode_Vk(uint32_t* rende
+ {
+     LOG_DEBUG("");
+ 
++    VelaAutoDrs::Bounds autoDrsBounds {};
++    if (VelaAutoDrs::GetDynamicBounds(displayWidth, displayHeight, autoDrsBounds))
++    {
++        if (renderHeight != nullptr)
++            *renderHeight = autoDrsBounds.optH;
++        if (renderWidth != nullptr)
++            *renderWidth = autoDrsBounds.optW;
++        if (renderWidth != nullptr && renderHeight != nullptr)
++            return FFX_OK;
++        return FFX_ERROR_INVALID_ARGUMENT;
++    }
++
+     auto ratio = GetQualityOverrideRatioFfx(qualityMode).value_or(qualityRatios[(UINT) qualityMode]);
+ 
+     if (renderHeight != nullptr)
+diff --git a/OptiScaler/inputs/FSR3_Dx12.cpp b/OptiScaler/inputs/FSR3_Dx12.cpp
+index df3e79e8..d626a453 100644
+--- a/OptiScaler/inputs/FSR3_Dx12.cpp
++++ b/OptiScaler/inputs/FSR3_Dx12.cpp
+@@ -16,6 +16,7 @@
+ #include "detours/detours.h"
+ #include "fsr3/ffx_fsr3upscaler.h"
+ #include "fsr3/dx12/ffx_dx12.h"
++#include <upscalers/sgsr3/VelaAutoDrs.h>
+ 
+ // FSR3
+ typedef Fsr3::FfxErrorCode (*PFN_ffxFsr3UpscalerContextCreate)(
+@@ -612,14 +613,20 @@ static Fsr3::FfxErrorCode ffxFsr3ContextDestroy_Pattern_Dx12(Fsr3::FfxFsr3Upscal
+ 
+ static float ffxFsr3GetUpscaleRatioFromQualityMode_Dx12(Fsr3::FfxFsr3UpscalerQualityMode qualityMode)
+ {
+-    auto ratio = GetQualityOverrideRatioFfx(qualityMode).value_or(qualityRatios[(UINT) qualityMode]);
++    const auto autoDrs = VelaAutoDrs::QueryRatio(0u, 0u);
++    auto ratio = autoDrs.has_value()
++                     ? autoDrs.value()
++                     : GetQualityOverrideRatioFfx(qualityMode).value_or(qualityRatios[(UINT) qualityMode]);
+     LOG_DEBUG("Quality mode: {}, Upscale ratio: {}", (UINT) qualityMode, ratio);
+     return ratio;
+ }
+ 
+ static float ffxFsr3GetUpscaleRatioFromQualityMode_Pattern_Dx12(Fsr3::FfxFsr3UpscalerQualityMode qualityMode)
+ {
+-    auto ratio = GetQualityOverrideRatioFfx(qualityMode).value_or(qualityRatios[(UINT) qualityMode]);
++    const auto autoDrs = VelaAutoDrs::QueryRatio(0u, 0u);
++    auto ratio = autoDrs.has_value()
++                     ? autoDrs.value()
++                     : GetQualityOverrideRatioFfx(qualityMode).value_or(qualityRatios[(UINT) qualityMode]);
+     LOG_DEBUG("Quality mode: {}, Upscale ratio: {}", (UINT) qualityMode, ratio);
+     return ratio;
+ }
+@@ -629,6 +636,18 @@ static Fsr3::FfxErrorCode ffxFsr3GetRenderResolutionFromQualityMode_Dx12(uint32_
+                                                                          uint32_t displayHeight,
+                                                                          Fsr3::FfxFsr3UpscalerQualityMode qualityMode)
+ {
++    VelaAutoDrs::Bounds autoDrsBounds {};
++    if (VelaAutoDrs::GetDynamicBounds(displayWidth, displayHeight, autoDrsBounds))
++    {
++        if (pRenderWidth != nullptr)
++            *pRenderWidth = autoDrsBounds.optW;
++        if (pRenderHeight != nullptr)
++            *pRenderHeight = autoDrsBounds.optH;
++        if (pRenderWidth != nullptr && pRenderHeight != nullptr)
++            return Fsr3::FFX_OK;
++        return Fsr3::FFX_ERROR_INVALID_ARGUMENT;
++    }
++
+     auto ratio = GetQualityOverrideRatioFfx(qualityMode).value_or(qualityRatios[(UINT) qualityMode]);
+ 
+     if (pRenderWidth != nullptr)
+diff --git a/OptiScaler/inputs/FfxApiExe_Dx12.cpp b/OptiScaler/inputs/FfxApiExe_Dx12.cpp
+index 4997069f..ad5ab5f5 100644
+--- a/OptiScaler/inputs/FfxApiExe_Dx12.cpp
++++ b/OptiScaler/inputs/FfxApiExe_Dx12.cpp
+@@ -22,6 +22,7 @@
+ #include "ffx_upscale.h"
+ #include "dx12/ffx_api_dx12.h"
+ #include "FfxApiExe_Dx12.h"
++#include <upscalers/sgsr3/VelaAutoDrs.h>
+ #include <iterator>
+ 
+ inline static PfnFfxCreateContext _D3D12_CreateContext = nullptr;
+@@ -321,22 +322,33 @@ static ffxReturnCode_t exe_ffxQuery_Dx12(ffxContext* context, ffxQueryDescHeader
+     if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE)
+     {
+         auto ratioDesc = (ffxQueryDescUpscaleGetRenderResolutionFromQualityMode*) desc;
+-        auto ratio = GetQualityOverrideRatioFfx(ratioDesc->qualityMode)
+-                         .value_or(GetDefaultQualityRatioFfx(ratioDesc->qualityMode));
+-        if (ratio <= 0.0f)
+-            ratio = 1.5f;
++        VelaAutoDrs::Bounds autoDrsBounds {};
++        uint32_t outW = 0;
++        uint32_t outH = 0;
++        if (VelaAutoDrs::GetDynamicBounds(ratioDesc->displayWidth, ratioDesc->displayHeight, autoDrsBounds))
++        {
++            outW = autoDrsBounds.optW;
++            outH = autoDrsBounds.optH;
++        }
++        else
++        {
++            auto ratio = GetQualityOverrideRatioFfx(ratioDesc->qualityMode)
++                             .value_or(GetDefaultQualityRatioFfx(ratioDesc->qualityMode));
++            if (ratio <= 0.0f)
++                ratio = 1.5f;
+ 
+-        uint32_t outW = (uint32_t) (ratioDesc->displayWidth / ratio);
+-        uint32_t outH = (uint32_t) (ratioDesc->displayHeight / ratio);
++            outW = (uint32_t) (ratioDesc->displayWidth / ratio);
++            outH = (uint32_t) (ratioDesc->displayHeight / ratio);
+ 
+-        if (Config::Instance()->RoundInternalResolution.has_value())
+-        {
+-            const int r = Config::Instance()->RoundInternalResolution.value();
+-            if (r > 0)
++            if (Config::Instance()->RoundInternalResolution.has_value())
+             {
+-                const uint32_t ru = static_cast<uint32_t>(r);
+-                outW -= outW % ru;
+-                outH -= outH % ru;
++                const int r = Config::Instance()->RoundInternalResolution.value();
++                if (r > 0)
++                {
++                    const uint32_t ru = static_cast<uint32_t>(r);
++                    outW -= outW % ru;
++                    outH -= outH % ru;
++                }
+             }
+         }
+ 
+@@ -357,8 +369,11 @@ static ffxReturnCode_t exe_ffxQuery_Dx12(ffxContext* context, ffxQueryDescHeader
+     else if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE)
+     {
+         auto scaleDesc = (ffxQueryDescUpscaleGetUpscaleRatioFromQualityMode*) desc;
+-        auto ratio = GetQualityOverrideRatioFfx((FfxApiUpscaleQualityMode) scaleDesc->qualityMode)
+-                         .value_or(GetDefaultQualityRatioFfx(scaleDesc->qualityMode));
++        const auto autoDrsRatio = VelaAutoDrs::QueryRatio(0u, 0u);
++        auto ratio = autoDrsRatio.has_value()
++                         ? autoDrsRatio.value()
++                         : GetQualityOverrideRatioFfx((FfxApiUpscaleQualityMode) scaleDesc->qualityMode)
++                               .value_or(GetDefaultQualityRatioFfx(scaleDesc->qualityMode));
+         if (ratio <= 0.0f)
+             ratio = 1.5f;
+ 
+diff --git a/OptiScaler/inputs/FfxApi_Dx12.cpp b/OptiScaler/inputs/FfxApi_Dx12.cpp
+index 1313b845..69b96105 100644
+--- a/OptiScaler/inputs/FfxApi_Dx12.cpp
++++ b/OptiScaler/inputs/FfxApi_Dx12.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include "ffx_upscale.h"
+ #include "dx12/ffx_api_dx12.h"
++#include <upscalers/sgsr3/VelaAutoDrs.h>
+ 
+ #include <iterator>
+ #include <magic_enum.hpp>
+@@ -486,22 +487,33 @@ ffxReturnCode_t ffxQuery_Dx12(ffxContext* context, ffxQueryDescHeader* desc)
+     if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE)
+     {
+         auto ratioDesc = (ffxQueryDescUpscaleGetRenderResolutionFromQualityMode*) desc;
+-        auto ratio = GetQualityOverrideRatioFfx(ratioDesc->qualityMode)
+-                         .value_or(GetDefaultQualityRatioFfx(ratioDesc->qualityMode));
+-        if (ratio <= 0.0f)
+-            ratio = 1.5f;
++        VelaAutoDrs::Bounds autoDrsBounds {};
++        uint32_t outW = 0;
++        uint32_t outH = 0;
++        if (VelaAutoDrs::GetDynamicBounds(ratioDesc->displayWidth, ratioDesc->displayHeight, autoDrsBounds))
++        {
++            outW = autoDrsBounds.optW;
++            outH = autoDrsBounds.optH;
++        }
++        else
++        {
++            auto ratio = GetQualityOverrideRatioFfx(ratioDesc->qualityMode)
++                             .value_or(GetDefaultQualityRatioFfx(ratioDesc->qualityMode));
++            if (ratio <= 0.0f)
++                ratio = 1.5f;
+ 
+-        uint32_t outW = (uint32_t) (ratioDesc->displayWidth / ratio);
+-        uint32_t outH = (uint32_t) (ratioDesc->displayHeight / ratio);
++            outW = (uint32_t) (ratioDesc->displayWidth / ratio);
++            outH = (uint32_t) (ratioDesc->displayHeight / ratio);
+ 
+-        if (Config::Instance()->RoundInternalResolution.has_value())
+-        {
+-            const int r = Config::Instance()->RoundInternalResolution.value();
+-            if (r > 0)
++            if (Config::Instance()->RoundInternalResolution.has_value())
+             {
+-                const uint32_t ru = static_cast<uint32_t>(r);
+-                outW -= outW % ru;
+-                outH -= outH % ru;
++                const int r = Config::Instance()->RoundInternalResolution.value();
++                if (r > 0)
++                {
++                    const uint32_t ru = static_cast<uint32_t>(r);
++                    outW -= outW % ru;
++                    outH -= outH % ru;
++                }
+             }
+         }
+ 
+@@ -522,8 +534,11 @@ ffxReturnCode_t ffxQuery_Dx12(ffxContext* context, ffxQueryDescHeader* desc)
+     else if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE)
+     {
+         auto scaleDesc = (ffxQueryDescUpscaleGetUpscaleRatioFromQualityMode*) desc;
+-        auto ratio = GetQualityOverrideRatioFfx((FfxApiUpscaleQualityMode) scaleDesc->qualityMode)
+-                         .value_or(GetDefaultQualityRatioFfx(scaleDesc->qualityMode));
++        const auto autoDrsRatio = VelaAutoDrs::QueryRatio(0u, 0u);
++        auto ratio = autoDrsRatio.has_value()
++                         ? autoDrsRatio.value()
++                         : GetQualityOverrideRatioFfx((FfxApiUpscaleQualityMode) scaleDesc->qualityMode)
++                               .value_or(GetDefaultQualityRatioFfx(scaleDesc->qualityMode));
+         if (ratio <= 0.0f)
+             ratio = 1.5f;
+ 
+diff --git a/OptiScaler/inputs/FfxApi_Vk.cpp b/OptiScaler/inputs/FfxApi_Vk.cpp
+index 20cab566..2f55e7ed 100644
+--- a/OptiScaler/inputs/FfxApi_Vk.cpp
++++ b/OptiScaler/inputs/FfxApi_Vk.cpp
+@@ -16,6 +16,7 @@
+ #include <nvsdk_ngx_vk.h>
+ #include <nvsdk_ngx_helpers_vk.h>
+ #include <misc/DeferredRelease.h>
++#include <upscalers/sgsr3/VelaAutoDrs.h>
+ #include <iterator>
+ 
+ static std::unordered_map<ffxContext, ffxCreateContextDescUpscale> _initParams;
+@@ -555,22 +556,33 @@ ffxReturnCode_t ffxQuery_Vk(ffxContext* context, ffxQueryDescHeader* desc)
+     if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE)
+     {
+         auto ratioDesc = (ffxQueryDescUpscaleGetRenderResolutionFromQualityMode*) desc;
+-        auto ratio = GetQualityOverrideRatioFfx(ratioDesc->qualityMode)
+-                         .value_or(GetDefaultQualityRatioFfx(ratioDesc->qualityMode));
+-        if (ratio <= 0.0f)
+-            ratio = 1.5f;
++        VelaAutoDrs::Bounds autoDrsBounds {};
++        uint32_t outW = 0;
++        uint32_t outH = 0;
++        if (VelaAutoDrs::GetDynamicBounds(ratioDesc->displayWidth, ratioDesc->displayHeight, autoDrsBounds))
++        {
++            outW = autoDrsBounds.optW;
++            outH = autoDrsBounds.optH;
++        }
++        else
++        {
++            auto ratio = GetQualityOverrideRatioFfx(ratioDesc->qualityMode)
++                             .value_or(GetDefaultQualityRatioFfx(ratioDesc->qualityMode));
++            if (ratio <= 0.0f)
++                ratio = 1.5f;
+ 
+-        uint32_t outW = (uint32_t) (ratioDesc->displayWidth / ratio);
+-        uint32_t outH = (uint32_t) (ratioDesc->displayHeight / ratio);
++            outW = (uint32_t) (ratioDesc->displayWidth / ratio);
++            outH = (uint32_t) (ratioDesc->displayHeight / ratio);
+ 
+-        if (Config::Instance()->RoundInternalResolution.has_value())
+-        {
+-            const int r = Config::Instance()->RoundInternalResolution.value();
+-            if (r > 0)
++            if (Config::Instance()->RoundInternalResolution.has_value())
+             {
+-                const uint32_t ru = static_cast<uint32_t>(r);
+-                outW -= outW % ru;
+-                outH -= outH % ru;
++                const int r = Config::Instance()->RoundInternalResolution.value();
++                if (r > 0)
++                {
++                    const uint32_t ru = static_cast<uint32_t>(r);
++                    outW -= outW % ru;
++                    outH -= outH % ru;
++                }
+             }
+         }
+ 
+@@ -591,8 +603,11 @@ ffxReturnCode_t ffxQuery_Vk(ffxContext* context, ffxQueryDescHeader* desc)
+     else if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE)
+     {
+         auto scaleDesc = (ffxQueryDescUpscaleGetUpscaleRatioFromQualityMode*) desc;
+-        auto ratio = GetQualityOverrideRatioFfx((FfxApiUpscaleQualityMode) scaleDesc->qualityMode)
+-                         .value_or(GetDefaultQualityRatioFfx(scaleDesc->qualityMode));
++        const auto autoDrsRatio = VelaAutoDrs::QueryRatio(0u, 0u);
++        auto ratio = autoDrsRatio.has_value()
++                         ? autoDrsRatio.value()
++                         : GetQualityOverrideRatioFfx((FfxApiUpscaleQualityMode) scaleDesc->qualityMode)
++                               .value_or(GetDefaultQualityRatioFfx(scaleDesc->qualityMode));
+         if (ratio <= 0.0f)
+             ratio = 1.5f;
+ 
+diff --git a/OptiScaler/inputs/NVNGX_DLSS_Dx11.cpp b/OptiScaler/inputs/NVNGX_DLSS_Dx11.cpp
+index af1841e3..07791ba9 100644
+--- a/OptiScaler/inputs/NVNGX_DLSS_Dx11.cpp
++++ b/OptiScaler/inputs/NVNGX_DLSS_Dx11.cpp
+@@ -19,6 +19,7 @@
+ #include <imgui/ImGuiNotify.hpp>
+ #include <misc/IdentifyGpu.h>
+ #include <upscalers/sgsr3/VelaLive.h>
++#include <upscalers/sgsr3/VelaAutoDrs.h>
+ 
+ static ID3D11Device* D3D11Device = nullptr;
+ static std::atomic<bool> _d3d11DeviceDestroyed { false };
+@@ -935,6 +936,20 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_EvaluateFeature(ID3D11DeviceConte
+     auto upscaleResult = deviceContext->Evaluate(InDevCtx, InParameters);
+     activeContext->lastEvalFrame = state.frameCount;
+ 
++    if (upscaleResult)
++    {
++        unsigned int subW = 0, subH = 0;
++        InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &subW);
++        InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &subH);
++        const uint32_t activeRw = (subW > 0 && subH > 0) ? subW : deviceContext->RenderWidth();
++        const uint32_t activeRh = (subW > 0 && subH > 0) ? subH : deviceContext->RenderHeight();
++        const auto& lv = VelaLive::Cur();
++        const bool isFsr4Npu = deviceContext->GetUpscalerType() == Upscaler::SGSR3_on12 &&
++                               VelaLive::IsFsr4Full(lv.model) && lv.npu != 0;
++        VelaAutoDrs::OnEvaluate(activeRw, activeRh, deviceContext->DisplayWidth(), deviceContext->DisplayHeight(),
++                                isFsr4Npu);
++    }
++
+     if (State::Instance().activeFgInput == FGInput::Upscaler && IsFGSourceFeature(handleId))
+     {
+         if (WithDx12::IsInited())
+diff --git a/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp b/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp
+index 70827175..63e52ea9 100644
+--- a/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp
++++ b/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp
+@@ -26,6 +26,7 @@
+ #include <misc/IdentifyGpu.h>
+ #include <upscalers/sgsr3/Dx12Unwrap.h>
+ #include <upscalers/sgsr3/VelaLive.h>
++#include <upscalers/sgsr3/VelaAutoDrs.h>
+ 
+ static ankerl::unordered_dense::map<unsigned int, ContextData<IFeature_Dx12>> Dx12Contexts;
+ static std::unordered_map<unsigned int, NVSDK_NGX_Feature> HandleToFeature;
+@@ -1501,7 +1502,19 @@ static NVSDK_NGX_Result TryEvaluateOptiFeature(ID3D12GraphicsCommandList* InCmdL
+         UpscalerInputsDx12::UpscaleEnd(InCmdList, InParameters, feature);
+     }
+ 
+-    if (!evalSuccess)
++    if (evalSuccess)
++    {
++        unsigned int subW = 0, subH = 0;
++        InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &subW);
++        InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &subH);
++        const uint32_t activeRw = (subW > 0 && subH > 0) ? subW : feature->RenderWidth();
++        const uint32_t activeRh = (subW > 0 && subH > 0) ? subH : feature->RenderHeight();
++        const auto& lv = VelaLive::Cur();
++        const bool isFsr4Npu = feature->GetUpscalerType() == Upscaler::SGSR3 && VelaLive::IsFsr4Full(lv.model) &&
++                               lv.npu != 0;
++        VelaAutoDrs::OnEvaluate(activeRw, activeRh, feature->DisplayWidth(), feature->DisplayHeight(), isFsr4Npu);
++    }
++    else
+     {
+         LOG_ERROR("Feature evaluation failed for '{}'", feature->Name());
+         ImGui::InsertNotification({ ImGuiToastType::Error, 10000, "Upscaler failed to run!" });
+diff --git a/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp b/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
+index 139f235c..ade25a4e 100644
+--- a/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
++++ b/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
+@@ -18,6 +18,7 @@
+ #include <misc/IdentifyGpu.h>
+ #include "nvsdk_ngx_vk.h"
+ #include <upscalers/sgsr3/VelaLive.h>
++#include <upscalers/sgsr3/VelaAutoDrs.h>
+ #include <hooks/VelaVkDefer.h>
+ #include <hooks/VelaUnityVk.h>
+ 
+@@ -1209,7 +1210,19 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer
+ 
+ 
+     if (upscaleResult)
++    {
++        unsigned int subW = 0, subH = 0;
++        InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &subW);
++        InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &subH);
++        const uint32_t activeRw = (subW > 0 && subH > 0) ? subW : deviceContext->RenderWidth();
++        const uint32_t activeRh = (subW > 0 && subH > 0) ? subH : deviceContext->RenderHeight();
++        const auto& lv = VelaLive::Cur();
++        const bool isFsr4Npu = deviceContext->GetUpscalerType() == Upscaler::SGSR3 && VelaLive::IsFsr4Full(lv.model) &&
++                               lv.npu != 0;
++        VelaAutoDrs::OnEvaluate(activeRw, activeRh, deviceContext->DisplayWidth(), deviceContext->DisplayHeight(),
++                                isFsr4Npu);
+         velaDefer.Commit();
++    }
+ 
+     return upscaleResult ? NVSDK_NGX_Result_Success : NVSDK_NGX_Result_Fail;
+ }
+diff --git a/OptiScaler/inputs/XeSS_Common.cpp b/OptiScaler/inputs/XeSS_Common.cpp
+index a914fee8..d3606fc6 100644
+--- a/OptiScaler/inputs/XeSS_Common.cpp
++++ b/OptiScaler/inputs/XeSS_Common.cpp
+@@ -6,6 +6,7 @@
+ #include <proxies/Nvngx_Proxy.h>
+ #include <NVNGX_Parameter.h>
+ #include <nvsdk_ngx_vk.h>
++#include <upscalers/sgsr3/VelaAutoDrs.h>
+ 
+ static std::optional<float> GetQualityOverrideRatio(const xess_quality_settings_t input)
+ {
+@@ -199,6 +200,16 @@ xess_result_t hk_xessGetInputResolution(xess_context_handle_t hContext, const xe
+     if (pOutputResolution == nullptr || pInputResolution == nullptr)
+         return XESS_RESULT_ERROR_INVALID_ARGUMENT;
+ 
++    VelaAutoDrs::Bounds autoDrsBounds {};
++    if (VelaAutoDrs::GetDynamicBounds(pOutputResolution->x, pOutputResolution->y, autoDrsBounds))
++    {
++        pInputResolution->x = autoDrsBounds.optW;
++        pInputResolution->y = autoDrsBounds.optH;
++        LOG_DEBUG("Auto-DRS XeSS input: {}x{} (ratio {:.2f}x)", autoDrsBounds.optW, autoDrsBounds.optH,
++                  autoDrsBounds.ratio);
++        return XESS_RESULT_SUCCESS;
++    }
++
+     unsigned int OutWidth;
+     unsigned int OutHeight;
+     float scalingRatio = 0.0f;
+@@ -313,6 +324,31 @@ xess_result_t hk_xessGetOptimalInputResolution(xess_context_handle_t hContext, c
+ 
+     LOG_DEBUG("pOutputResolution: {}x{}", pOutputResolution->x, pOutputResolution->y);
+ 
++    VelaAutoDrs::Bounds autoDrsBounds {};
++    if (VelaAutoDrs::GetDynamicBounds(pOutputResolution->x, pOutputResolution->y, autoDrsBounds))
++    {
++        if (pInputResolutionOptimal != nullptr)
++        {
++            pInputResolutionOptimal->x = autoDrsBounds.optW;
++            pInputResolutionOptimal->y = autoDrsBounds.optH;
++        }
++        if (pInputResolutionMin != nullptr)
++        {
++            pInputResolutionMin->x = autoDrsBounds.minW;
++            pInputResolutionMin->y = autoDrsBounds.minH;
++        }
++        if (pInputResolutionMax != nullptr)
++        {
++            pInputResolutionMax->x = autoDrsBounds.maxW;
++            pInputResolutionMax->y = autoDrsBounds.maxH;
++        }
++
++        LOG_DEBUG("Auto-DRS XeSS: Optimal {}x{}, Min {}x{}, Max {}x{} (ratio {:.2f}x)", autoDrsBounds.optW,
++                  autoDrsBounds.optH, autoDrsBounds.minW, autoDrsBounds.minH, autoDrsBounds.maxW, autoDrsBounds.maxH,
++                  autoDrsBounds.ratio);
++        return XESS_RESULT_SUCCESS;
++    }
++
+     unsigned int OutWidth;
+     unsigned int OutHeight;
+     float scalingRatio = 0.0f;
+diff --git a/OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp b/OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp
+index 76b60371..1f7f6924 100644
+--- a/OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp
++++ b/OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp
+@@ -4,6 +4,7 @@
+ #include <MathUtils.h>
+ #include <upscalers/VelaFgMetaEmitter.h>
+ #include <upscalers/sgsr3/VelaLive.h>
++#include <upscalers/sgsr3/VelaAutoDrs.h>
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -117,13 +118,19 @@ bool Fsr4FeatureVk::InitInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Paramete
+         return Refuse("FSR 4.1 Lite runs at 640x360..display -> 1080p / 16:10 / 1440p");
+     }
+     // 4. the provider
+-    if (!_core.Create(Device, PhysicalDevice, RenderWidth(), RenderHeight(), TargetWidth(), TargetHeight(), DepthInverted(),
++    uint32_t fsr4MaxW = RenderWidth();
++    uint32_t fsr4MaxH = RenderHeight();
++    if (!lite)
++        VelaAutoDrs::Fsr4MaxRenderExtent(RenderWidth(), RenderHeight(), TargetWidth(), TargetHeight(), fsr4MaxW,
++                                         fsr4MaxH);
++    if (!_core.Create(Device, PhysicalDevice, fsr4MaxW, fsr4MaxH, TargetWidth(), TargetHeight(), DepthInverted(),
+                       IsHdr(), LowResMV(), JitteredMV(), lite, (uint32_t) VelaLive::St().cur.lossy,
+                       (uint32_t) VelaLive::St().cur.npu, AutoExposure()))
+         return Refuse("the provider did not start (log above)");
+-    _rw = RenderWidth();
+-    _rh = RenderHeight();
+-    LOG_INFO("Vela FSR 4 (Vulkan): ready, {}x{} -> {}x{}", RenderWidth(), RenderHeight(), TargetWidth(), TargetHeight());
++    _rw = fsr4MaxW;
++    _rh = fsr4MaxH;
++    LOG_INFO("Vela FSR 4 (Vulkan): ready, {}x{} (max {}x{}) -> {}x{}", RenderWidth(), RenderHeight(), _rw, _rh,
++             TargetWidth(), TargetHeight());
+     SetInit(true);
+     return true;
+ }
+@@ -155,8 +162,8 @@ bool Fsr4FeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Para
+     unsigned int sw = 0, sh = 0;
+     InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &sw);
+     InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &sh);
+-    const uint32_t rw = sw != 0 ? sw : _rw;
+-    const uint32_t rh = sh != 0 ? sh : _rh;
++    const uint32_t rw = sw != 0 ? sw : std::min(RenderWidth(), _rw);
++    const uint32_t rh = sh != 0 ? sh : std::min(RenderHeight(), _rh);
+     if (rw == 0 || rh == 0)
+         return Refuse("the render subrect is invalid");
+     bool forceReset = false;
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp b/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
+index 33dad2cf..dacb9d02 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
+@@ -6,6 +6,7 @@
+ #include <Config.h>
+ #include <Util.h>
+ #include "VelaLive.h"
++#include "VelaAutoDrs.h"
+ #include <upscalers/VelaFgMetaEmitter.h>
+ #include <MathUtils.h>
+ 
+@@ -180,14 +181,21 @@ bool SGSR3FeatureDx12::InitModeAndBackends(ID3D12Device* device)
+                     VelaLive::MarkFsr4Failed(Handle()->Id);
+             }
+         }
+-        else if ((VelaLive::IsFsr4Full(lm) || lm == VelaLive::Model::Fsr4Lite) &&
+-                 !_fsr4.Init(device, RenderWidth(), RenderHeight(), TargetWidth(), TargetHeight(), DepthInverted(), IsHdr(),
+-                             LowResMV(), JitteredMV(), lm == VelaLive::Model::Fsr4Lite,
+-                             (uint32_t) VelaLive::St().cur.lossy, (uint32_t) VelaLive::St().cur.npu, AutoExposure()))
++        else if (VelaLive::IsFsr4Full(lm) || lm == VelaLive::Model::Fsr4Lite)
+         {
+-            LOG_WARN("SGSR3: FSR 4 VK is not available here; SGSR 2 instead");
+-            if (Handle() != nullptr)
+-                VelaLive::MarkFsr4Failed(Handle()->Id);
++            uint32_t fsr4MaxW = RenderWidth();
++            uint32_t fsr4MaxH = RenderHeight();
++            if (lm != VelaLive::Model::Fsr4Lite)
++                VelaAutoDrs::Fsr4MaxRenderExtent(RenderWidth(), RenderHeight(), TargetWidth(), TargetHeight(),
++                                                 fsr4MaxW, fsr4MaxH);
++            if (!_fsr4.Init(device, fsr4MaxW, fsr4MaxH, TargetWidth(), TargetHeight(), DepthInverted(), IsHdr(),
++                            LowResMV(), JitteredMV(), lm == VelaLive::Model::Fsr4Lite,
++                            (uint32_t) VelaLive::St().cur.lossy, (uint32_t) VelaLive::St().cur.npu, AutoExposure()))
++            {
++                LOG_WARN("SGSR3: FSR 4 VK is not available here; SGSR 2 instead");
++                if (Handle() != nullptr)
++                    VelaLive::MarkFsr4Failed(Handle()->Id);
++            }
+         }
+     }
+ 
+diff --git a/OptiScaler/upscalers/sgsr3/VelaAutoDrs.h b/OptiScaler/upscalers/sgsr3/VelaAutoDrs.h
+new file mode 100644
+index 00000000..67d6675e
+--- /dev/null
++++ b/OptiScaler/upscalers/sgsr3/VelaAutoDrs.h
+@@ -0,0 +1,705 @@
++#pragma once
++// Vela Closed-Loop Auto-DRS (Target-FPS Dynamic Resolution Scaling).
++// Controlled live via /tmp/vela-live/<appid>.ini (and plugin live.json):
++//   drs_target_fps=<int>     0 = off (default), 15..240 = target FPS (e.g. 30, 40, 45, 60)
++//   drs_min_scale=<float>    sharpest / highest internal res ratio (default 1.5, clamped 1.0..3.0)
++//   drs_max_scale=<float>    lowest internal res ratio (default 3.0, clamped drs_min_scale..3.0)
++//
++// Core controller (Controller, ScaleDim, Bounds) is pure C++20 with zero Win32/OptiScaler dependencies so it can be
++// compiled and unit-tested directly on host by defining VELA_AUTODRS_CORE_ONLY before including this header.
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <limits>
++#include <mutex>
++#include <optional>
++
++namespace VelaAutoDrs
++{
++enum class Status : uint8_t
++{
++    Off = 0,
++    Armed,
++    Active,
++    GameStatic
++};
++
++struct Settings
++{
++    int targetFps = 0;
++    float minScale = 1.5f;
++    float maxScale = 3.0f;
++};
++
++struct Bounds
++{
++    uint32_t optW = 0;
++    uint32_t optH = 0;
++    uint32_t minW = 0;
++    uint32_t minH = 0;
++    uint32_t maxW = 0;
++    uint32_t maxH = 0;
++    float ratio = 1.5f;
++    float effectiveMaxScale = 3.0f;
++};
++
++struct UpdateResult
++{
++    bool statusChanged = false;
++    Status status = Status::Off;
++    const char* staticReason = nullptr;
++    bool ratioChanged = false;
++    float prevRatio = 1.5f;
++    float newRatio = 1.5f;
++    float ewmaMs = 0.0f;
++    float targetMs = 0.0f;
++    int targetFps = 0;
++    float minScale = 1.5f;
++    float effectiveMaxScale = 3.0f;
++};
++
++// FSR 4.1.1's NPU HTP graph (nf4_k1h*) is output-anchored and shared across native/quality/balanced/performance/drs;
++// only ultraperf (outputWidth / renderWidth >= 2.99f) swaps to nf4up_k1h* with a reset. Keeping effective max scale
++// at <= 2.95f guarantees zero NPU graph reloads or stalls across the entire Auto-DRS range.
++inline constexpr float kFsr4NpuSafeMaxScale = 2.95f;
++inline constexpr double kFsr4NpuMaxRatioGuard = 2.985;
++
++inline uint32_t ScaleDim(uint32_t displayDim, float ratio, uint32_t roundStep = 2u, bool fsr4NpuGuard = false,
++                         bool allowFsr4UpSwitch = false)
++{
++    if (displayDim == 0u)
++        return 0u;
++    if (!std::isfinite(ratio) || ratio <= 1.0f)
++        return displayDim;
++    const uint32_t step = (roundStep >= 2u) ? roundStep : 2u;
++    const double rawD = std::floor(static_cast<double>(displayDim) / static_cast<double>(ratio) + 0.5);
++    uint32_t raw = rawD > 0.0 ? static_cast<uint32_t>(rawD) : step;
++    uint32_t aligned = (raw / step) * step;
++    const uint32_t minAllowed = std::min(displayDim, 64u);
++    if (aligned < minAllowed)
++        aligned = (minAllowed / step) * step;
++    if (aligned == 0u)
++        aligned = std::min(displayDim, step);
++    if (fsr4NpuGuard && !allowFsr4UpSwitch)
++    {
++        while (aligned + step <= displayDim &&
++               (static_cast<double>(displayDim) / static_cast<double>(aligned)) >= kFsr4NpuMaxRatioGuard)
++        {
++            aligned += step;
++        }
++    }
++    if (aligned > displayDim)
++        aligned = displayDim;
++    return aligned;
++}
++
++class Controller
++{
++  public:
++    static constexpr float kEwmaAlpha = 0.20f;
++    static constexpr float kMinValidDtMs = 1.0f;
++    static constexpr float kMaxValidDtMs = 250.0f;
++    static constexpr float kMissThresholdFactor = 1.08f;        // > 108% target frametime
++    static constexpr float kHeadroomThresholdFactor = 0.82f;    // >= 18% headroom
++    static constexpr float kHeadroomInstantCapFactor = 0.92f;   // avoid scaling up into an active spike
++    static constexpr float kStepDownMultiplier = 1.05f;         // +5% ratio (lower internal res)
++    static constexpr float kStepUpMultiplier = 0.97f;           // -3% ratio (higher internal res)
++    static constexpr uint32_t kMissStreakRequired = 3u;         // 3 consecutive missed frames
++    static constexpr uint32_t kHeadroomStreakRequired = 25u;    // 25+ consecutive headroom frames
++    static constexpr uint32_t kWarmupFrames = 12u;              // warmup after enable / target change
++    static constexpr uint32_t kSettleFramesDown = 4u;           // GPU pipeline settle after scale-down
++    static constexpr uint32_t kSettleFramesUp = 8u;             // GPU pipeline settle after scale-up
++    static constexpr uint32_t kRuntimeQueryStartFrame = 5u;     // ignore one-shot init queries before frame 5
++    static constexpr uint32_t kMinRuntimeQueries = 3u;          // queries on distinct frames to confirm live DRS
++    static constexpr uint32_t kStaticDetectFrames = 120u;       // frames before declaring static if not polling
++    static constexpr uint32_t kIgnoreDetectFrames = 60u;        // frames ignoring a >= 0.15x ratio shift
++
++    bool IsEnabled() const { return _enabledAtomic.load(std::memory_order_acquire); }
++
++    UpdateResult Configure(int targetFps, float minScale, float maxScale, bool allowFsr4UpSwitch = false)
++    {
++        std::lock_guard<std::mutex> lock(_mu);
++        UpdateResult res {};
++
++        const int cleanFps = (targetFps <= 0) ? 0 : std::clamp(targetFps, 15, 240);
++        const float cleanMin = std::isfinite(minScale) ? std::clamp(minScale, 1.0f, 3.0f) : 1.5f;
++        const float cleanMax = std::isfinite(maxScale) ? std::clamp(maxScale, cleanMin, 3.0f) : 3.0f;
++
++        const bool sameConfig = (_cfg.targetFps == cleanFps) && (std::fabs(_cfg.minScale - cleanMin) < 1e-4f) &&
++                                (std::fabs(_cfg.maxScale - cleanMax) < 1e-4f) &&
++                                (_allowFsr4UpSwitch == allowFsr4UpSwitch);
++        if (sameConfig)
++        {
++            FillCommonLocked(res);
++            return res;
++        }
++
++        const bool wasEnabled = _enabled;
++        const int prevFps = _cfg.targetFps;
++        _cfg.targetFps = cleanFps;
++        _cfg.minScale = cleanMin;
++        _cfg.maxScale = cleanMax;
++        _allowFsr4UpSwitch = allowFsr4UpSwitch;
++
++        if (cleanFps == 0)
++        {
++            _enabled = false;
++            _enabledAtomic.store(false, std::memory_order_release);
++            _ewmaInit = false;
++            _ewmaMs = 0.0f;
++            _missStreak = 0;
++            _headroomStreak = 0;
++            _cooldownFrames = 0;
++            _framesSinceArm = 0;
++            _runtimeQueryCount = 0;
++            _lastQueryEvalFrame = (std::numeric_limits<uint64_t>::max)();
++            _ignoreCheckFrames = 0;
++            _renderChangedSeen = false;
++            _initialRenderW = 0;
++            _currentRatio = cleanMin;
++            if (wasEnabled || _status != Status::Off)
++            {
++                _status = Status::Off;
++                res.statusChanged = true;
++            }
++            FillCommonLocked(res);
++            return res;
++        }
++
++        _enabled = true;
++        _enabledAtomic.store(true, std::memory_order_release);
++        const float effMax = EffectiveMaxScaleLocked();
++
++        if (!wasEnabled || prevFps != cleanFps)
++        {
++            if (!wasEnabled)
++            {
++                if (_lastObservedRatio >= cleanMin && _lastObservedRatio <= effMax)
++                    _currentRatio = _lastObservedRatio;
++                else
++                    _currentRatio = cleanMin;
++            }
++            else
++            {
++                _currentRatio = std::clamp(_currentRatio, cleanMin, effMax);
++            }
++            _ewmaInit = false;
++            _ewmaMs = 0.0f;
++            _missStreak = 0;
++            _headroomStreak = 0;
++            _cooldownFrames = kWarmupFrames;
++            _framesSinceArm = 0;
++            _runtimeQueryCount = 0;
++            _lastQueryEvalFrame = (std::numeric_limits<uint64_t>::max)();
++            _ignoreCheckFrames = 0;
++            _renderChangedSeen = false;
++            _initialRenderW = 0;
++            _status = Status::Armed;
++            res.statusChanged = true;
++        }
++        else
++        {
++            // Range-only update: keep live state and clamp ratio cleanly.
++            _currentRatio = std::clamp(_currentRatio, cleanMin, effMax);
++        }
++
++        FillCommonLocked(res);
++        return res;
++    }
++
++    UpdateResult OnQuery(uint32_t displayW, uint32_t displayH)
++    {
++        std::lock_guard<std::mutex> lock(_mu);
++        UpdateResult res {};
++        (void) displayW;
++        (void) displayH;
++        if (!_enabled)
++        {
++            FillCommonLocked(res);
++            return res;
++        }
++
++        if (_evalFrames >= kRuntimeQueryStartFrame && _evalFrames != _lastQueryEvalFrame)
++        {
++            _lastQueryEvalFrame = _evalFrames;
++            ++_runtimeQueryCount;
++            if (_runtimeQueryCount >= kMinRuntimeQueries && _status != Status::Active)
++            {
++                _status = Status::Active;
++                _ignoreCheckFrames = 0;
++                _initialRenderW = 0;
++                _renderChangedSeen = false;
++                res.statusChanged = true;
++            }
++        }
++        FillCommonLocked(res);
++        return res;
++    }
++
++    UpdateResult OnEvaluate(float dtMs, uint32_t renderW, uint32_t renderH, uint32_t displayW, uint32_t displayH,
++                            bool isFsr4Npu)
++    {
++        std::lock_guard<std::mutex> lock(_mu);
++        UpdateResult res {};
++        ++_evalFrames;
++        _isFsr4Npu = isFsr4Npu;
++        if (renderW > 0u && displayW > 0u)
++            _lastObservedRatio = static_cast<float>(displayW) / static_cast<float>(renderW);
++
++        if (!_enabled)
++        {
++            FillCommonLocked(res);
++            return res;
++        }
++
++        const float effMax = EffectiveMaxScaleLocked();
++        if (_currentRatio > effMax)
++            _currentRatio = effMax;
++        else if (_currentRatio < _cfg.minScale)
++            _currentRatio = _cfg.minScale;
++
++        ++_framesSinceArm;
++
++        // Detect static games that never poll optimal dimensions during gameplay.
++        if (_status == Status::Armed && _framesSinceArm >= kStaticDetectFrames &&
++            _runtimeQueryCount < kMinRuntimeQueries)
++        {
++            _status = Status::GameStatic;
++            res.statusChanged = true;
++            res.staticReason = "not polling DRS";
++            FillCommonLocked(res);
++            return res;
++        }
++
++        if (_status == Status::GameStatic)
++        {
++            FillCommonLocked(res);
++            return res;
++        }
++
++        // Track whether an active-polling game actually applies our returned dimensions.
++        if (_status == Status::Active && renderW > 0u && renderH > 0u && displayW > 0u && displayH > 0u)
++        {
++            if (_initialRenderW == 0u)
++            {
++                _initialRenderW = renderW;
++            }
++            else if (renderW != _initialRenderW)
++            {
++                _renderChangedSeen = true;
++                _ignoreCheckFrames = 0;
++            }
++            else if (!_renderChangedSeen && std::fabs(_currentRatio - _lastObservedRatio) >= 0.15f)
++            {
++                if (++_ignoreCheckFrames >= kIgnoreDetectFrames)
++                {
++                    _status = Status::GameStatic;
++                    res.statusChanged = true;
++                    res.staticReason = "ignoring DRS response";
++                    FillCommonLocked(res);
++                    return res;
++                }
++            }
++        }
++
++        // Ignore pauses, loading hitches, and duplicate sub-millisecond multi-viewport evaluates.
++        if (!std::isfinite(dtMs) || dtMs < kMinValidDtMs || dtMs > kMaxValidDtMs)
++        {
++            FillCommonLocked(res);
++            return res;
++        }
++
++        if (!_ewmaInit)
++        {
++            _ewmaMs = dtMs;
++            _ewmaInit = true;
++        }
++        else
++        {
++            _ewmaMs = kEwmaAlpha * dtMs + (1.0f - kEwmaAlpha) * _ewmaMs;
++        }
++
++        // Keep EWMA warm while Armed, but only adjust ratio once live DRS polling is confirmed.
++        if (_status != Status::Active)
++        {
++            FillCommonLocked(res);
++            return res;
++        }
++
++        if (_cooldownFrames > 0u)
++        {
++            --_cooldownFrames;
++            FillCommonLocked(res);
++            return res;
++        }
++
++        const float targetMs = 1000.0f / static_cast<float>(_cfg.targetFps);
++        const float missLimitMs = targetMs * kMissThresholdFactor;
++        const float headroomLimitMs = targetMs * kHeadroomThresholdFactor;
++        const float headroomInstantMs = targetMs * kHeadroomInstantCapFactor;
++
++        if (_ewmaMs > missLimitMs)
++        {
++            ++_missStreak;
++            _headroomStreak = 0;
++            if (_missStreak >= kMissStreakRequired)
++            {
++                const float prev = _currentRatio;
++                const float next = std::min(effMax, prev * kStepDownMultiplier);
++                _missStreak = 0;
++                if (next > prev + 0.0005f)
++                {
++                    _currentRatio = next;
++                    _cooldownFrames = kSettleFramesDown;
++                    res.ratioChanged = true;
++                    res.prevRatio = prev;
++                    res.newRatio = next;
++                }
++            }
++        }
++        else if (_ewmaMs <= headroomLimitMs && dtMs <= headroomInstantMs)
++        {
++            ++_headroomStreak;
++            _missStreak = 0;
++            if (_headroomStreak >= kHeadroomStreakRequired)
++            {
++                const float prev = _currentRatio;
++                const float next = std::max(_cfg.minScale, prev * kStepUpMultiplier);
++                _headroomStreak = 0;
++                if (next < prev - 0.0005f)
++                {
++                    _currentRatio = next;
++                    _cooldownFrames = kSettleFramesUp;
++                    res.ratioChanged = true;
++                    res.prevRatio = prev;
++                    res.newRatio = next;
++                }
++            }
++        }
++        else
++        {
++            // Asymmetric deadband (82%..108% target frametime): hold steady with zero pumping.
++            _missStreak = 0;
++            _headroomStreak = 0;
++        }
++
++        FillCommonLocked(res);
++        return res;
++    }
++
++    bool ComputeBounds(uint32_t displayW, uint32_t displayH, uint32_t roundStep, Bounds& out) const
++    {
++        std::lock_guard<std::mutex> lock(_mu);
++        if (!_enabled || displayW == 0u || displayH == 0u)
++            return false;
++
++        const float effMax = EffectiveMaxScaleLocked();
++        const float cur = std::clamp(_currentRatio, _cfg.minScale, effMax);
++
++        out.ratio = cur;
++        out.effectiveMaxScale = effMax;
++        out.optW = ScaleDim(displayW, cur, roundStep, _isFsr4Npu, _allowFsr4UpSwitch);
++        out.optH = ScaleDim(displayH, cur, roundStep, _isFsr4Npu, _allowFsr4UpSwitch);
++        out.minW = ScaleDim(displayW, effMax, roundStep, _isFsr4Npu, _allowFsr4UpSwitch);
++        out.minH = ScaleDim(displayH, effMax, roundStep, _isFsr4Npu, _allowFsr4UpSwitch);
++        const uint32_t ceilingW = ScaleDim(displayW, _cfg.minScale, roundStep, false, true);
++        const uint32_t ceilingH = ScaleDim(displayH, _cfg.minScale, roundStep, false, true);
++
++        // During startup allocation queries (< kRuntimeQueryStartFrame), expose ceiling = display / minScale so the
++        // game allocates G-buffers large enough for the sharpest Auto-DRS step. Once running, cap Max to Optimal so
++        // DRS engines that clamp into [Min, Max] track our live closed-loop target without exceeding initial RT size.
++        if (_evalFrames < kRuntimeQueryStartFrame)
++        {
++            out.maxW = std::max(out.optW, ceilingW);
++            out.maxH = std::max(out.optH, ceilingH);
++        }
++        else
++        {
++            out.maxW = std::min(out.optW, ceilingW);
++            out.maxH = std::min(out.optH, ceilingH);
++            out.optW = out.maxW;
++            out.optH = out.maxH;
++        }
++
++        if (out.minW > out.optW)
++            out.minW = out.optW;
++        if (out.minH > out.optH)
++            out.minH = out.optH;
++        return true;
++    }
++
++    // Computes FSR 4 context maxRenderSize ceiling so upward & downward Auto-DRS scaling stays inside
++    // Fsr4VkCore::FitsDynamicRender with zero context recreations and zero NPU graph reloads.
++    void ComputeFsr4MaxRender(uint32_t initialRenderW, uint32_t initialRenderH, uint32_t targetW, uint32_t targetH,
++                              uint32_t& outMaxW, uint32_t& outMaxH) const
++    {
++        std::lock_guard<std::mutex> lock(_mu);
++        outMaxW = initialRenderW;
++        outMaxH = initialRenderH;
++        if (!_enabled || targetW == 0u || targetH == 0u)
++            return;
++        auto ceilEven = [](uint32_t dim, float scale) -> uint32_t
++        {
++            const uint32_t raw = static_cast<uint32_t>(std::ceil(static_cast<double>(dim) / static_cast<double>(scale)));
++            const uint32_t even = (raw + 1u) & ~1u;
++            return std::min(dim, std::max(even, 64u));
++        };
++        outMaxW = std::min(targetW, std::max(initialRenderW, ceilEven(targetW, _cfg.minScale)));
++        outMaxH = std::min(targetH, std::max(initialRenderH, ceilEven(targetH, _cfg.minScale)));
++    }
++
++    std::optional<float> CurrentRatio() const
++    {
++        std::lock_guard<std::mutex> lock(_mu);
++        if (!_enabled)
++            return std::nullopt;
++        return std::clamp(_currentRatio, _cfg.minScale, EffectiveMaxScaleLocked());
++    }
++
++    Status CurrentStatus() const
++    {
++        std::lock_guard<std::mutex> lock(_mu);
++        return _status;
++    }
++
++    float EwmaMs() const
++    {
++        std::lock_guard<std::mutex> lock(_mu);
++        return _ewmaMs;
++    }
++
++    uint64_t EvalFrames() const
++    {
++        std::lock_guard<std::mutex> lock(_mu);
++        return _evalFrames;
++    }
++
++    void ResetForTest()
++    {
++        std::lock_guard<std::mutex> lock(_mu);
++        _cfg = Settings {};
++        _enabled = false;
++        _enabledAtomic.store(false, std::memory_order_release);
++        _allowFsr4UpSwitch = false;
++        _isFsr4Npu = false;
++        _status = Status::Off;
++        _currentRatio = 1.5f;
++        _lastObservedRatio = 0.0f;
++        _ewmaInit = false;
++        _ewmaMs = 0.0f;
++        _missStreak = 0;
++        _headroomStreak = 0;
++        _cooldownFrames = 0;
++        _evalFrames = 0;
++        _framesSinceArm = 0;
++        _runtimeQueryCount = 0;
++        _lastQueryEvalFrame = (std::numeric_limits<uint64_t>::max)();
++        _initialRenderW = 0;
++        _ignoreCheckFrames = 0;
++        _renderChangedSeen = false;
++    }
++
++  private:
++    float EffectiveMaxScaleLocked() const
++    {
++        if (_isFsr4Npu && !_allowFsr4UpSwitch)
++            return std::max(_cfg.minScale, std::min(_cfg.maxScale, kFsr4NpuSafeMaxScale));
++        return _cfg.maxScale;
++    }
++
++    void FillCommonLocked(UpdateResult& res) const
++    {
++        res.status = _status;
++        res.targetFps = _cfg.targetFps;
++        res.minScale = _cfg.minScale;
++        res.effectiveMaxScale = EffectiveMaxScaleLocked();
++        res.ewmaMs = _ewmaMs;
++        res.targetMs = _cfg.targetFps > 0 ? (1000.0f / static_cast<float>(_cfg.targetFps)) : 0.0f;
++        if (!res.ratioChanged)
++        {
++            res.prevRatio = _currentRatio;
++            res.newRatio = _currentRatio;
++        }
++    }
++
++    mutable std::mutex _mu;
++    Settings _cfg {};
++    bool _enabled = false;
++    std::atomic<bool> _enabledAtomic { false };
++    bool _allowFsr4UpSwitch = false;
++    bool _isFsr4Npu = false;
++    Status _status = Status::Off;
++    float _currentRatio = 1.5f;
++    float _lastObservedRatio = 0.0f;
++    bool _ewmaInit = false;
++    float _ewmaMs = 0.0f;
++    uint32_t _missStreak = 0;
++    uint32_t _headroomStreak = 0;
++    uint32_t _cooldownFrames = 0;
++    uint64_t _evalFrames = 0;
++    uint32_t _framesSinceArm = 0;
++    uint32_t _runtimeQueryCount = 0;
++    uint64_t _lastQueryEvalFrame = (std::numeric_limits<uint64_t>::max)();
++    uint32_t _initialRenderW = 0;
++    uint32_t _ignoreCheckFrames = 0;
++    bool _renderChangedSeen = false;
++};
++} // namespace VelaAutoDrs
++
++#ifndef VELA_AUTODRS_CORE_ONLY
++#include "VelaLive.h"
++#include <chrono>
++
++namespace VelaAutoDrs
++{
++inline Controller& Instance()
++{
++    static Controller s;
++    return s;
++}
++
++inline bool AllowFsr4UpSwitchEnv()
++{
++    static const bool allow = []
++    {
++        const char* e = std::getenv("VELA_DRS_ALLOW_UP_SWITCH");
++        return e != nullptr && e[0] == '1';
++    }();
++    return allow;
++}
++
++inline void LogUpdate(const UpdateResult& r)
++{
++    if (r.statusChanged)
++    {
++        switch (r.status)
++        {
++        case Status::Off:
++            LOG_INFO("Auto-DRS: off");
++            break;
++        case Status::Armed:
++            LOG_INFO("Auto-DRS: armed (target {} fps, scale {:.2f}x..{:.2f}x, cur {:.2f}x)", r.targetFps, r.minScale,
++                     r.effectiveMaxScale, r.newRatio);
++            break;
++        case Status::Active:
++            LOG_INFO("Auto-DRS: active (target {} fps, scale {:.2f}x..{:.2f}x, cur {:.2f}x)", r.targetFps, r.minScale,
++                     r.effectiveMaxScale, r.newRatio);
++            break;
++        case Status::GameStatic:
++            LOG_INFO("Auto-DRS: game static ({})", r.staticReason != nullptr ? r.staticReason : "not polling DRS");
++            break;
++        }
++    }
++    if (r.ratioChanged)
++    {
++        static std::atomic<uint64_t> lastLogMs { 0 };
++        const uint64_t nowMs = static_cast<uint64_t>(
++            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
++                .count());
++        const bool atBound = (r.newRatio <= r.minScale + 0.001f) || (r.newRatio >= r.effectiveMaxScale - 0.001f);
++        uint64_t prevMs = lastLogMs.load(std::memory_order_relaxed);
++        if (atBound || nowMs - prevMs >= 2000u)
++        {
++            if (lastLogMs.compare_exchange_strong(prevMs, nowMs, std::memory_order_relaxed))
++            {
++                LOG_INFO("Auto-DRS: ratio {:.2f}x -> {:.2f}x (ewma {:.1f} ms, target {:.1f} ms)", r.prevRatio,
++                         r.newRatio, r.ewmaMs, r.targetMs);
++            }
++        }
++        else
++        {
++            LOG_DEBUG("Auto-DRS: ratio {:.2f}x -> {:.2f}x (ewma {:.1f} ms, target {:.1f} ms)", r.prevRatio, r.newRatio,
++                      r.ewmaMs, r.targetMs);
++        }
++    }
++}
++
++inline void SyncFromLive(bool force = false)
++{
++    const VelaLive::Values& lv = VelaLive::Poll(force);
++    const UpdateResult r = Instance().Configure(lv.drsTargetFps, lv.drsMinScale, lv.drsMaxScale, AllowFsr4UpSwitchEnv());
++    LogUpdate(r);
++}
++
++inline bool IsEnabled() { return Instance().IsEnabled(); }
++
++inline std::optional<float> QueryRatio(uint32_t displayW = 0u, uint32_t displayH = 0u)
++{
++    SyncFromLive(false);
++    if (!Instance().IsEnabled())
++        return std::nullopt;
++    LogUpdate(Instance().OnQuery(displayW, displayH));
++    return Instance().CurrentRatio();
++}
++
++inline bool GetDynamicBounds(uint32_t displayW, uint32_t displayH, Bounds& out)
++{
++    SyncFromLive(false);
++    if (!Instance().IsEnabled())
++        return false;
++    LogUpdate(Instance().OnQuery(displayW, displayH));
++    uint32_t roundStep = 2u;
++    if (auto* cfg = Config::Instance(); cfg != nullptr && cfg->RoundInternalResolution.has_value())
++    {
++        const int r = cfg->RoundInternalResolution.value();
++        if (r > 1)
++            roundStep = static_cast<uint32_t>(r);
++    }
++    return Instance().ComputeBounds(displayW, displayH, roundStep, out);
++}
++
++inline void Fsr4MaxRenderExtent(uint32_t initialRenderW, uint32_t initialRenderH, uint32_t targetW, uint32_t targetH,
++                                uint32_t& outMaxW, uint32_t& outMaxH)
++{
++    SyncFromLive(true);
++    Instance().ComputeFsr4MaxRender(initialRenderW, initialRenderH, targetW, targetH, outMaxW, outMaxH);
++}
++
++inline void OnEvaluate(uint32_t renderW, uint32_t renderH, uint32_t displayW, uint32_t displayH, bool isFsr4Npu)
++{
++    SyncFromLive(false);
++    static std::mutex clockMu;
++    static std::chrono::steady_clock::time_point lastTp {};
++    static uint64_t primaryArea = 0;
++    static uint32_t smallerAreaStreak = 0;
++    float dtMs = 0.0f;
++    {
++        std::lock_guard<std::mutex> lock(clockMu);
++        const uint64_t area = static_cast<uint64_t>(displayW) * static_cast<uint64_t>(displayH);
++        if (area > 0u)
++        {
++            if (area >= primaryArea)
++            {
++                primaryArea = area;
++                smallerAreaStreak = 0;
++            }
++            else if (area * 2u < primaryArea)
++            {
++                // Ignore secondary mini-viewports (e.g. reflections/UI) unless the display resolution truly shrank.
++                if (++smallerAreaStreak < 10u)
++                    return;
++                primaryArea = area;
++                smallerAreaStreak = 0;
++            }
++            else
++            {
++                smallerAreaStreak = 0;
++            }
++        }
++        const auto now = std::chrono::steady_clock::now();
++        if (lastTp.time_since_epoch().count() != 0)
++            dtMs = std::chrono::duration<float, std::milli>(now - lastTp).count();
++        lastTp = now;
++    }
++    if (!Instance().IsEnabled())
++    {
++        // Still keep evalFrames & lastObservedRatio fresh so enabling mid-game seeds cleanly.
++        (void) Instance().OnEvaluate(dtMs, renderW, renderH, displayW, displayH, isFsr4Npu);
++        return;
++    }
++    LogUpdate(Instance().OnEvaluate(dtMs, renderW, renderH, displayW, displayH, isFsr4Npu));
++}
++} // namespace VelaAutoDrs
++#endif // VELA_AUTODRS_CORE_ONLY
+diff --git a/OptiScaler/upscalers/sgsr3/VelaLive.h b/OptiScaler/upscalers/sgsr3/VelaLive.h
+index bee1474e..781f597c 100644
+--- a/OptiScaler/upscalers/sgsr3/VelaLive.h
++++ b/OptiScaler/upscalers/sgsr3/VelaLive.h
+@@ -66,6 +66,9 @@ struct Values
+     int lossy = 1;    // FSR 4.1 Lite: network every N-th frame
+     int npu = 0;      // FSR 4.1 Lite network on the NPU: 0 off, 1 exact, 2 async
+     int npuexact = -1; // Full FSR 4.1.1 NPU schedule: -1 unset (default exact), 0 async, 1 exact (polled live, no recreate)
++    int drsTargetFps = 0;   // Closed-loop Auto-DRS target FPS: 0 = off, 15..240 = active (polled live, no recreate)
++    float drsMinScale = 1.5f; // Auto-DRS sharpest upscale ratio (highest internal res, default 1.5)
++    float drsMaxScale = 3.0f; // Auto-DRS lowest-res upscale ratio (default 3.0)
+ };
+ 
+ // Vela 0.8.13 / v0.21.0: per-handle FSR 4 / ANF failure tracking so one failing context (e.g. a secondary
+@@ -229,7 +232,24 @@ inline Values Parse(const std::string& text)
+             v.npu = std::max(0, std::min(atoi(s.c_str()), 2));
+         else if (k == "npuexact")
+             v.npuexact = (s == "0") ? 0 : (s == "1") ? 1 : -1;
++        else if (k == "drs_target_fps")
++        {
++            const int fps = atoi(s.c_str());
++            v.drsTargetFps = fps <= 0 ? 0 : std::clamp(fps, 15, 240);
++        }
++        else if (k == "drs_min_scale")
++        {
++            if (std::isfinite(f) && f >= 1.0f && f <= 3.0f)
++                v.drsMinScale = f;
++        }
++        else if (k == "drs_max_scale")
++        {
++            if (std::isfinite(f) && f >= 1.0f && f <= 3.0f)
++                v.drsMaxScale = f;
++        }
+     }
++    if (v.drsMaxScale < v.drsMinScale)
++        v.drsMaxScale = v.drsMinScale;
+     return v;
+ }
+ 
+@@ -312,10 +332,10 @@ inline const Values& Poll(bool force = false)
+     s.text = text;
+     s.cur = Parse(text);
+     ApplyRatio(s.cur);
+-    LOG_INFO("Vela live ({0}): model {1} ratio {2} amax {3} alphak {4} mk {5} fresh {6} sq {7} ncap {8} disocc {9} lossy {10} npu {11} npuexact {12}",
++    LOG_INFO("Vela live ({0}): model {1} ratio {2} amax {3} alphak {4} mk {5} fresh {6} sq {7} ncap {8} disocc {9} lossy {10} npu {11} npuexact {12} drs_fps {13} drs_scale {14:.2f}..{15:.2f}",
+              text.empty() ? "no file, launch settings" : p, ModelName(s.cur.model), s.cur.ratio, s.cur.amax,
+              s.cur.alphaK, s.cur.mk, s.cur.fresh, s.cur.sq, s.cur.ncap, s.cur.disocc, s.cur.lossy, s.cur.npu,
+-             s.cur.npuexact);
++             s.cur.npuexact, s.cur.drsTargetFps, s.cur.drsMinScale, s.cur.drsMaxScale);
+     return s.cur;
+ }
+ 
+-- 
+2.54.0.windows.1
+

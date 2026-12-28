@@ -21,6 +21,9 @@ import urllib.error
 import urllib.request
 
 REPO = "zrprod9-cmyk/vela"
+TARGET_RELEASE_TAG = "v0.35.0"
+TARGET_NPU_PKG = 49
+REQUIRED_NPU_VER = TARGET_NPU_PKG
 RELEASES_LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 INSTALLER_URL = f"https://github.com/{REPO}/releases/latest/download/install-vela-npu.sh"
 UNINSTALLER_URL = f"https://github.com/{REPO}/releases/latest/download/uninstall-vela-npu.sh"
@@ -36,6 +39,12 @@ USER_NPU_REL = os.path.join(".local", "share", "vela", "npu")
 USER_SERVICE_REL = os.path.join(".config", "systemd", "user", "vela-npu.service")
 USER_RELEASE_NAME = "release.env"
 CDSP_DEV_PATH = "/dev/fastrpc-cdsp"
+CDSP_NODES = (CDSP_DEV_PATH, "/dev/fastrpc-cdsp-secure")
+
+
+def cdsp_present(nodes=CDSP_NODES):
+    """True when at least one Qualcomm FastRPC cDSP device node exists in /dev."""
+    return any(os.path.exists(p) for p in (nodes or ()))
 OS_DROPIN_PATHS = (
     "/usr/lib/systemd/system/cdsprpcd.service.d/10-armada.conf",
     "/usr/lib/udev/rules.d/61-armada-fastrpc.rules",
@@ -335,12 +344,14 @@ def _classify_stage(line):
     lo = line.lower()
     if "rolling back" in lo or "vela_npu_rolled_back" in lo:
         return "rolling_back"
-    if "== 0." in lo or "downloading latest" in lo:
+    if "== 0." in lo or "downloading latest" in lo or "downloading vela npu" in lo:
         return "downloading"
     if "== 1." in lo or "our image" in lo or "downloading user npu" in lo:
         return "downloading"
     if "sha256 ok" in lo or "verifying" in lo:
         return "verifying"
+    if "removing" in lo or "uninstalling" in lo:
+        return "uninstalling"
     if "== 2." in lo or "dsp shell" in lo:
         return "dsp"
     if "== 3." in lo or "install the two extensions" in lo or "extracting user npu" in lo:
@@ -352,15 +363,51 @@ def _classify_stage(line):
     return None
 
 
+def extract_error_detail(lines):
+    """Extract the last human-readable failure detail from installer output lines, trimmed to 200 chars."""
+    for raw in reversed(list(lines or ())):
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        if "Vela NPU: FAILED - " in s:
+            msg = s.split("FAILED - ", 1)[1].strip()
+            if msg:
+                return msg[:200]
+        elif s.startswith("ERROR:"):
+            msg = s[len("ERROR:"):].strip()
+            if msg:
+                return msg[:200]
+        elif s.startswith("ERROR "):
+            msg = s[len("ERROR "):].strip()
+            if msg:
+                return msg[:200]
+    return None
+
+
 def classify_error(error_str, lines=()):
     """Map raw updater errors and installer output lines to structured plain-language error codes."""
     blob = " ".join([str(error_str or "")] + [str(x) for x in (lines or ())]).lower()
     if "bad_password" in blob or "incorrect password" in blob or "authentication failure" in blob:
         return "bad_password"
+    if "unsupported_chip" in blob or "npu graphs are built for" in blob:
+        return "unsupported_chip"
+    if "dsp shell version mismatch" in blob or "0x80000416" in blob:
+        return "dsp_mismatch"
     if "sha256_mismatch" in blob or "sha256 does not match" in blob or "invalid_sha256" in blob or "checksum" in blob:
         return "sha256_mismatch"
     if "no space left" in blob or "enospc" in blob or "disk full" in blob:
         return "no_space"
+    if (
+        "no_cdsp" in blob
+        or "fastrpc-cdsp is missing" in blob
+        or "fastrpc-cdsp: no such file" in blob
+        or "cannot access '/dev/fastrpc-cdsp'" in blob
+        or "cannot open /dev/fastrpc-cdsp" in blob
+        or "no cdsp" in blob
+        or "missing cdsp" in blob
+        or ("udevadm wait" in blob and "cdsp" in blob)
+    ):
+        return "no_cdsp"
     if "no dsp partition" in blob or "cannot read the /cdsp/" in blob:
         return "no_dsp_part"
     if "still running" in blob or "pgrep fsr4npud" in blob or "eitembusy" in blob or "daemon_busy" in blob:
@@ -379,7 +426,7 @@ class NpuUpdater:
                  ssl_context=None, ext_release_path=EXT_RELEASE_PATH, helper_path=HELPER_PATH,
                  stage_dir=STAGE_DIR, home=None, ext_raw_path=EXT_RAW_PATH,
                  rootless_check=None, user_dir=None, user_service_file=None,
-                 run_cmd=subprocess.run, on_complete=None):
+                 run_cmd=subprocess.run, on_complete=None, chip_policy=None, cdsp_check=None):
         self.settings_dir = settings_dir
         self.home = home
         self.cache_path = os.path.join(settings_dir, CACHE_FILE)
@@ -398,6 +445,8 @@ class NpuUpdater:
         self._user_service_file = user_service_file if user_service_file is not None else (user_service_path(home) if home else None)
         self._run_cmd = run_cmd
         self._on_complete = on_complete
+        self._chip_policy = chip_policy
+        self._cdsp_check = cdsp_check
         self._lock = threading.Lock()
         self._bg_checking = False
         self._pwless_cache = None  # (ts_mono, bool)
@@ -406,12 +455,33 @@ class NpuUpdater:
             "stage": "",
             "error": None,
             "error_code": None,
+            "error_detail": None,
             "rolled_back": False,
             "exit_code": None,
             "lines": [],
             "started_at": 0.0,
             "finished_at": 0.0,
         }
+
+    def _chip_support(self):
+        """Return (chip_supported: bool, chip_note: str | None) using the same convention as npu.py (npu or fsr4)."""
+        pol = self._chip_policy() if callable(self._chip_policy) else self._chip_policy
+        if not isinstance(pol, dict):
+            return True, None
+        supported = bool(pol.get("npu") or pol.get("fsr4") or pol.get("fg_npu"))
+        note = pol.get("note")
+        return supported, (str(note) if note else None)
+
+    def _cdsp_ok(self):
+        """Pre-flight check for /dev/fastrpc-cdsp so devices lacking cDSP fail fast instead of waiting 90-120s."""
+        if self._cdsp_check is not None:
+            try:
+                return bool(self._cdsp_check())
+            except Exception:
+                return False
+        if os.name == "posix" and os.path.isdir("/sys/devices/soc0"):
+            return cdsp_present()
+        return True
 
     def _ctx(self):
         if self._ssl is None and self._ssl_factory is not None:
@@ -536,8 +606,20 @@ class NpuUpdater:
 
     def check_npu_update(self, ttl=CHECK_EVERY):
         """Lightweight non-blocking cached NPU package update check; refreshes in background when cache exceeds `ttl`."""
+        chip_supported, _ = self._chip_support()
         info = self._installed_info()
         installed = info["pkg"]
+        if not chip_supported:
+            return {
+                "installed_pkg": installed,
+                "install_mode": info["mode"],
+                "latest_pkg": None,
+                "latest_tag": None,
+                "has_update": False,
+                "checked_at": None,
+                "checking": False,
+                "chip_supported": False,
+            }
         c = self._load_cache()
         now = float(self.now())
         checked_at = float(c.get("checked_at") or 0.0)
@@ -568,10 +650,14 @@ class NpuUpdater:
             "has_update": bool(latest_pkg and (installed is None or latest_pkg > installed)),
             "checked_at": checked_at or None,
             "checking": checking,
+            "chip_supported": True,
         }
 
     def cached_has_update(self):
         """Zero-network cached check used for the System tab amber dot badge."""
+        chip_supported, _ = self._chip_support()
+        if not chip_supported:
+            return False
         info = self._installed_info()
         installed = info["pkg"]
         c = self._load_cache()
@@ -599,6 +685,7 @@ class NpuUpdater:
         return ok
 
     def status(self, refresh_remote=False):
+        chip_supported, chip_note = self._chip_support()
         info = self._installed_info()
         installed = info["pkg"]
         mode = info["mode"]
@@ -610,7 +697,7 @@ class NpuUpdater:
         )
         latest = self.check_latest(force=refresh_remote) if refresh_remote else self._load_cache()
         latest_pkg = latest.get("pkg") if isinstance(latest, dict) else None
-        has_update = bool(latest_pkg and (installed is None or latest_pkg > installed))
+        has_update = bool(chip_supported and latest_pkg and (installed is None or latest_pkg > installed))
         pwless = True if (rootless and mode != "sysext") else self.passwordless_ready()
         with self._lock:
             job = dict(self._job)
@@ -620,6 +707,9 @@ class NpuUpdater:
             "install_mode": mode,
             "rootless_ready": rootless,
             "can_migrate": can_mig,
+            "chip_supported": chip_supported,
+            "chip_note": chip_note,
+            "cdsp_present": self._cdsp_ok(),
             "latest_pkg": latest_pkg,
             "latest_tag": (latest.get("tag") if isinstance(latest, dict) else None),
             "raw_size": (latest.get("raw_size") if isinstance(latest, dict) else None),
@@ -629,8 +719,13 @@ class NpuUpdater:
         }
 
     def start(self, password=None, game_running=False):
+        chip_supported, _ = self._chip_support()
+        if not chip_supported:
+            return {"ok": False, "error": "unsupported_chip"}
         if game_running:
             return {"ok": False, "error": "game_running"}
+        if not self._cdsp_ok():
+            return {"ok": False, "error": "no_cdsp"}
         with self._lock:
             if self._job["state"] == "running":
                 return {"ok": True, "already_running": True}
@@ -644,6 +739,7 @@ class NpuUpdater:
                     "stage": "downloading",
                     "error": None,
                     "error_code": None,
+                    "error_detail": None,
                     "rolled_back": False,
                     "exit_code": None,
                     "lines": [],
@@ -664,6 +760,7 @@ class NpuUpdater:
                 "stage": "downloading",
                 "error": None,
                 "error_code": None,
+                "error_detail": None,
                 "rolled_back": False,
                 "exit_code": None,
                 "lines": [],
@@ -683,6 +780,8 @@ class NpuUpdater:
         """Migrate a legacy sysext install to password-free rootless user mode (1-time sudo uninstall + user install)."""
         if game_running:
             return {"ok": False, "error": "game_running"}
+        if not self._cdsp_ok():
+            return {"ok": False, "error": "no_cdsp"}
         if not self.is_rootless_ready():
             return {"ok": False, "error": "rootless_unavailable"}
         if not password:
@@ -696,6 +795,7 @@ class NpuUpdater:
                 "stage": "downloading",
                 "error": None,
                 "error_code": None,
+                "error_detail": None,
                 "rolled_back": False,
                 "exit_code": None,
                 "lines": [],
@@ -705,6 +805,111 @@ class NpuUpdater:
         t = threading.Thread(target=self._run_migrate_worker, args=(password,), daemon=True)
         t.start()
         return {"ok": True, "mode": "migrate"}
+
+    def uninstall_sysext(self, password=None, game_running=False):
+        """Uninstall a legacy system-extension NPU install via the verified GitHub uninstaller + 1-time sudo."""
+        if game_running:
+            return {"ok": False, "error": "game_running"}
+        if not password:
+            return {"ok": False, "need_password": True}
+        with self._lock:
+            if self._job["state"] == "running":
+                return {"ok": True, "already_running": True}
+            self._pwless_cache = None
+            self._job = {
+                "state": "running",
+                "stage": "uninstalling",
+                "error": None,
+                "error_code": None,
+                "error_detail": None,
+                "rolled_back": False,
+                "exit_code": None,
+                "lines": [],
+                "started_at": float(self.now()),
+                "finished_at": 0.0,
+            }
+        t = threading.Thread(target=self._run_uninstall_sysext_worker, args=(password,), daemon=True)
+        t.start()
+        return {"ok": True, "mode": "uninstall_sysext"}
+
+    def _run_uninstall_sysext_worker(self, password):
+        stage_dir = self._stage_dir()
+        env = _clean_subproc_env(stage_dir=stage_dir)
+        logf = self._open_install_log(f"mode=uninstall_sysext stage={stage_dir}")
+        tmp_script = None
+
+        def _log_line(line):
+            if logf is not None:
+                try:
+                    logf.write(line + "\n")
+                    logf.flush()
+                except OSError:
+                    pass
+
+        try:
+            msg0 = "== 0. downloading Vela NPU uninstaller from GitHub"
+            self._append_line(msg0)
+            _log_line(msg0)
+            raw = self._fetch_text(UNINSTALLER_URL, timeout=45, max_bytes=256 * 1024)
+            txt = raw.decode("utf-8", "replace")
+            if not txt.startswith("#!/bin/sh\n") or "vela-npu" not in txt:
+                _log_line("ERROR invalid uninstaller script")
+                self._finish("error", "invalid_uninstaller", 1, error_code="other")
+                return
+            fd, tmp_script = tempfile.mkstemp(prefix="vela-npu-uninst-", suffix=".sh", dir=stage_dir)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                f.write(txt)
+            os.chmod(tmp_script, 0o700)
+            msg3 = "== 3. removing Vela NPU system extension"
+            self._append_line(msg3)
+            _log_line(msg3)
+            proc = subprocess.Popen(
+                ["sudo", "-S", "-k", "-p", "", "/bin/sh", tmp_script],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1, env=env,
+            )
+            try:
+                proc.stdin.write(str(password) + "\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+            except OSError:
+                pass
+            bad_pw = False
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\r\n")
+                if not line:
+                    continue
+                lo = line.lower()
+                if "incorrect password" in lo or "sorry, try again" in lo or "authentication failure" in lo:
+                    bad_pw = True
+                    _log_line("[sudo authentication failed]")
+                    continue
+                _log_line(line)
+                self._append_line(line)
+            rc = proc.wait()
+            if bad_pw and rc != 0:
+                self._finish("error", "bad_password", rc, error_code="bad_password")
+                return
+            if rc != 0:
+                self._finish("error", f"uninstall_exit:{rc}", rc)
+                return
+            self._finish("ok", None, 0)
+        except Exception as e:
+            _log_line(f"ERROR: {e}")
+            self._append_line(f"ERROR: {e}")
+            self._finish("error", f"uninstall:{e}", 1)
+        finally:
+            if logf is not None:
+                try:
+                    logf.close()
+                except OSError:
+                    pass
+            if tmp_script:
+                try:
+                    os.unlink(tmp_script)
+                except OSError:
+                    pass
 
     def _run_migrate_worker(self, password):
         stage_dir = self._stage_dir()
@@ -773,15 +978,6 @@ class NpuUpdater:
                 self._job["lines"] = self._job["lines"][-40:]
 
     def _finish(self, state, error=None, exit_code=None, error_code=None, rolled_back=False):
-        with self._lock:
-            lines = list(self._job["lines"])
-            ec = error_code if error_code is not None else (classify_error(error, lines) if state == "error" else None)
-            self._job["state"] = state
-            self._job["error"] = error
-            self._job["error_code"] = ec
-            self._job["rolled_back"] = bool(rolled_back)
-            self._job["exit_code"] = exit_code
-            self._job["finished_at"] = float(self.now())
         self._pwless_cache = None
         cb = getattr(self, "_on_complete", None)
         if cb is not None:
@@ -789,6 +985,17 @@ class NpuUpdater:
                 cb(state)
             except Exception:
                 pass
+        with self._lock:
+            lines = list(self._job["lines"])
+            ec = error_code if error_code is not None else (classify_error(error, lines) if state == "error" else None)
+            detail = extract_error_detail(lines) if state == "error" else None
+            self._job["state"] = state
+            self._job["error"] = error
+            self._job["error_code"] = ec
+            self._job["error_detail"] = detail
+            self._job["rolled_back"] = bool(rolled_back)
+            self._job["exit_code"] = exit_code
+            self._job["finished_at"] = float(self.now())
 
     def _open_install_log(self, header):
         """Open <settings_dir>/npu-install.log to preserve full stdout+stderr of the last install attempt (never wiped on failure)."""
@@ -821,6 +1028,12 @@ class NpuUpdater:
             self._finish(state, error, exit_code, error_code=error_code, rolled_back=rolled_back)
 
         try:
+            if not self._cdsp_ok():
+                msg = "Vela NPU: FAILED - /dev/fastrpc-cdsp is missing on this device"
+                self._append_line(msg)
+                _log_line(msg)
+                _finish_logged("error", "no_cdsp", 1, error_code="no_cdsp")
+                return
             try:
                 self._run_cmd(
                     ["systemctl", "--user", "stop", "vela-npu.service"],
@@ -1105,6 +1318,10 @@ class NpuUpdater:
                 return False
 
         try:
+            if not self._cdsp_ok():
+                _emit("Vela NPU: FAILED - /dev/fastrpc-cdsp is missing on this device")
+                _finish_logged("error", "no_cdsp", 1, error_code="no_cdsp")
+                return
             if not self._user_dir or not self._user_service_file:
                 _emit("ERROR user install paths are not configured")
                 _finish_logged("error", "no_user_dir", 1)
@@ -1294,11 +1511,21 @@ class NpuUpdater:
             pass
         if self._user_dir and os.path.exists(self._user_dir):
             shutil.rmtree(self._user_dir, ignore_errors=True)
+        self._pwless_cache = None
+        cb = getattr(self, "_on_complete", None)
+        if cb is not None:
+            try:
+                cb("ok")
+            except Exception:
+                pass
         with self._lock:
             self._job = {
                 "state": "idle",
                 "stage": "",
                 "error": None,
+                "error_code": None,
+                "error_detail": None,
+                "rolled_back": False,
                 "exit_code": None,
                 "lines": [],
                 "started_at": 0.0,

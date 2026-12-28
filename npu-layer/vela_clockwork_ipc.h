@@ -57,7 +57,11 @@ struct alignas(64) VelaClockworkShm {
   std::atomic<uint32_t> fgEmaFrameUs;
   std::atomic<uint32_t> fgEmaWarpUs;
   std::atomic<uint32_t> fgEmaPackUs;
-  uint8_t pad2[20];
+  std::atomic<uint32_t> fgEngineMode;       // 0=npu, 1=qcom_bm, 2=qcom_hybrid
+  std::atomic<uint32_t> fgFlowAvailable;    // bit0=flow valid this frame, bit1=static frame, bit2=qcom_bm
+  std::atomic<uint32_t> fgGlobalMvPacked;   // packHalf2x16(globalPanUv.x, globalPanUv.y)
+  std::atomic<uint32_t> vrsOwnerAndMode;    // bits[0..7]=mode(0=off,1=bal,2=perf), bits[8..15]=owner(1=npufg,2=npusr)
+  uint8_t pad2[4];
 
   // ---- Cacheline 3: SR live telemetry & flow isolation ----
   std::atomic<uint32_t> srPresent;
